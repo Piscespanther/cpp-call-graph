@@ -44,7 +44,7 @@ import {
   applyFolderFilter,
   createFolderFilter,
 } from '../hierarchy/folderFilter';
-import { applyPathQueryFilter } from '../hierarchy/pathQuery';
+import { applyPathQueryFilter, orderNodesByMatch } from '../hierarchy/pathQuery';
 import { webviewResourceRoots } from '../webview/webviewHtml';
 
 export const VIEW_ID = 'cppCallGraph.graphView';
@@ -303,6 +303,13 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
    */
   private pathFilterKeepOnly = false;
   /**
+   * 「按输入排序」（用户 2026-12-08 要求）：让「仅保留」出来的子集按查询书写顺序从上到下排。
+   *
+   * 与「仅保留」配套，但它自己也是一个开关：关掉即回到布局原有顺序。
+   * 同样只活在内存里、随 `init` 还原。
+   */
+  private pathFilterOrderByQuery = false;
+  /**
    * 分块传输中的导出正文（键 = `会话 id|格式`）。
    *
    * 只在同一次导出的一串消息之间存活：收到 `last` 立刻取出并删除；序号不连续时也删除
@@ -491,6 +498,20 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
     this.postSummaries();
     this.postSession(session);
     await this.persist();
+  }
+
+  /**
+   * 重新下发某个已存在会话的图（数据在会话里变了之后调用）。
+   *
+   * 用途：命令开始时先把标签页开出来（只有根，让用户立刻看到「在工作」），
+   * 首层关系取回来之后再用它补发一次 —— 面板因此不必等到数据齐全才出现。
+   * 会话不在列表里（用户已关标签）时静默跳过，与 `postSession` 的归属校验同一口径。
+   */
+  refreshSession(session: CallSession): void {
+    if (!this.sessions.includes(session)) {
+      return;
+    }
+    this.postSession(session);
   }
 
   /** 忘掉某个会话的所有按 id 索引的缓存（关闭标签时统一走这里）。 */
@@ -720,11 +741,13 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
         const matchTag = message.matchTag === true;
         const tagOnly = message.tagOnly === true;
         const keepOnly = message.keepOnly === true;
+        const orderByQuery = message.orderByQuery === true;
         if (
           query === this.pathFilterQuery &&
           matchTag === this.pathFilterMatchTag &&
           tagOnly === this.pathFilterTagOnly &&
-          keepOnly === this.pathFilterKeepOnly
+          keepOnly === this.pathFilterKeepOnly &&
+          orderByQuery === this.pathFilterOrderByQuery
         ) {
           break;
         }
@@ -732,6 +755,7 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
         this.pathFilterMatchTag = matchTag;
         this.pathFilterTagOnly = tagOnly;
         this.pathFilterKeepOnly = keepOnly;
+        this.pathFilterOrderByQuery = orderByQuery;
         // 每个标签都要重发：过滤是窗口级的，非活动标签的图也得跟着变。
         for (const item of this.sessions) {
           this.postSession(item);
@@ -1296,6 +1320,7 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
         pathFilterMatchTag: this.pathFilterMatchTag,
         pathFilterTagOnly: this.pathFilterTagOnly,
         pathFilterKeepOnly: this.pathFilterKeepOnly,
+        pathFilterOrderByQuery: this.pathFilterOrderByQuery,
         // 收起状态同理：面板收到 init 会把本地的收起表清空，而宿主仍在按它算坐标 ——
         // 不下发就会出现「父框画着 − 号，子框一个都不画」（要点两下才恢复）。
         collapsed: this.sessions.map((session) => ({
@@ -1445,23 +1470,29 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
       session.rootId,
       folderFilter
     );
-    const { nodes, hidden: queryHidden } = applyPathQueryFilter(
-      folderKept,
-      session.rootId,
-      this.pathFilterQuery,
-      {
-        matchTag: this.pathFilterMatchTag,
-        tagOnly: this.pathFilterTagOnly,
-        // 「仅保留」= 翻转语义：留下命中节点与它们到根的祖先链，其余隐藏
-        keepOnly: this.pathFilterKeepOnly,
-        // 标签文字就是名称行上那两段文字（payload 里的同名字段），因此两侧不存在第二种口径：
-        // 面板显示什么，这里就匹配什么。
-        tagText: (file) => {
-          const parts = nameTagPartsFor(file, pathOptions);
-          return `${parts?.prefix ?? ''}${parts?.suffix ?? ''}`;
-        },
-      }
-    );
+    const {
+      nodes: filteredNodes,
+      hidden: queryHidden,
+      order,
+    } = applyPathQueryFilter(folderKept, session.rootId, this.pathFilterQuery, {
+      matchTag: this.pathFilterMatchTag,
+      tagOnly: this.pathFilterTagOnly,
+      // 「仅保留」= 翻转语义：留下命中节点与它们到根的祖先链，其余隐藏
+      keepOnly: this.pathFilterKeepOnly,
+      // 「按输入排序」只对「仅保留」有定义（排除模式下子集不是一个「列表」）
+      orderByQuery: this.pathFilterOrderByQuery && this.pathFilterKeepOnly,
+      // 标签文字就是名称行上那两段文字（payload 里的同名字段），因此两侧不存在第二种口径：
+      // 面板显示什么，这里就匹配什么。
+      tagText: (file) => {
+        const parts = nameTagPartsFor(file, pathOptions);
+        return `${parts?.prefix ?? ''}${parts?.suffix ?? ''}`;
+      },
+    });
+    // 按输入顺序重排兄弟：布局按 `children` 顺序纵向堆叠，这一步就是「a、b、c 从上到下」
+    const nodes =
+      this.pathFilterKeepOnly && this.pathFilterOrderByQuery
+        ? orderNodesByMatch(filteredNodes, order)
+        : filteredNodes;
     return {
       nodes,
       folderHidden,
@@ -1509,6 +1540,7 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
       logInfo(
         `临时路径过滤：隐藏 ${filteredCount} 个节点（查询「${this.pathFilterQuery.trim()}」` +
           `${this.pathFilterKeepOnly ? '，仅保留命中项' : ''}` +
+          `${this.pathFilterOrderByQuery && this.pathFilterKeepOnly ? '（按输入排序）' : ''}` +
           `${this.pathFilterMatchTag || this.pathFilterTagOnly ? '，匹配名称行标签' : ''}` +
           `${this.pathFilterTagOnly ? '（仅标签）' : ''}）。`
       );
@@ -1665,6 +1697,8 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
     pathFilterTagOnly: boolean;
     /** 「仅保留」开关（同样是临时状态，只用于断言）。 */
     pathFilterKeepOnly: boolean;
+    /** 「按输入排序」开关（同样是临时状态，只用于断言）。 */
+    pathFilterOrderByQuery: boolean;
   } {
     return {
       sessionIds: this.sessions.map((session) => session.id),
@@ -1683,6 +1717,7 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
       pathFilterMatchTag: this.pathFilterMatchTag,
       pathFilterTagOnly: this.pathFilterTagOnly,
       pathFilterKeepOnly: this.pathFilterKeepOnly,
+      pathFilterOrderByQuery: this.pathFilterOrderByQuery,
     };
   }
 }
@@ -1737,6 +1772,7 @@ type WebviewMessage =
       matchTag?: boolean;
       tagOnly?: boolean;
       keepOnly?: boolean;
+      orderByQuery?: boolean;
     }
   | { type: 'resetExpansion'; sessionId: string }
   | { type: 'openLocation'; sessionId: string; nodeId: string }

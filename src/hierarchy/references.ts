@@ -22,11 +22,11 @@ export const MAX_REFERENCE_HITS = 200;
 /**
  * 引用点处理的并发度。
  *
- * 纯串行时 200 个引用点 = 200 次串行语言服务往返，等待时间随引用数线性增长；
- * 每批 6 个既能把墙钟时间压下来，又对语言服务足够温和。
- * 「取消」在**每批之间**检查一次（比逐点检查略粗，但仍能在数百毫秒内生效）。
+ * 请求数在 2026-12-08 之后已经按「同一个外层函数只问一次」收敛过，
+ * 所以这里的并发调高到 10 仍然温和：200 个引用点、40 个外层函数 = 40 次往返，
+ * 4 批就能发完。取消在**每批之间**检查一次（数百毫秒内生效）。
  */
-export const REFERENCE_CONCURRENCY = 6;
+export const REFERENCE_CONCURRENCY = 10;
 
 /** 文本搜索兜底时只扫这些后缀（C/C++ 头文件与源文件）。 */
 const TEXT_SEARCH_INCLUDE = '**/*.{c,cc,cpp,cxx,c++,h,hh,hpp,hxx,h++,inl,ipp,tpp}';
@@ -361,15 +361,52 @@ async function answersFromHits(
     return { item, callSite: { uri: hit.uri, line: hit.line, text } };
   };
 
-  // 小并发：纯串行时 200 个引用点就是 200 次串行往返，等待时间随引用数线性增长。
-  // 每批 6 个（对语言服务足够温和），**每批之间**检查一次取消 —— 比"每个引用点之间"
-  // 粗一点，但足以让「取消」在几百毫秒内生效。
-  for (let start = 0; start < hits.length; start += REFERENCE_CONCURRENCY) {
+  // 先按「包含该引用点的最内层符号」分组（每个文件只问一次符号树，已缓存）。
+  // 同一个函数体里的 N 处引用只需要 **1 次** `prepareCallHierarchy`：这就是「提速」的关键 ——
+  // 200 个引用点如果分散在 40 个函数里，往返次数从 200 降到 40（用户 2026-12-08 第 4 条）。
+  // 取不到符号（符号树为空、或引用在函数之外）的引用点各自成组，退回逐点询问。
+  const groups = new Map<string, { hit: ReferenceHit; hits: ReferenceHit[] }>();
+  for (const hit of hits) {
+    const symbol = innermostSymbol(
+      await symbolsOf(hit.uri, symbolCache),
+      new vscode.Position(hit.line, hit.character)
+    );
+    const key = symbol
+      ? `${hit.uri.toString()}#${symbol.selectionRange.start.line}:${symbol.selectionRange.start.character}`
+      : `#${hit.uri.toString()}#${hit.line}:${hit.character}`;
+    const group = groups.get(key);
+    if (group) {
+      group.hits.push(hit);
+    } else {
+      groups.set(key, { hit, hits: [hit] });
+    }
+  }
+  const representatives = [...groups.values()];
+
+  // 小并发：纯串行时数十次串行往返，等待时间随分组数线性增长。
+  // 每批 10 个（口语服务对并发很宽容，且每个分组只问一次），**每批之间**检查一次取消 ——
+  // 比"每个引用点之间"粗一点，但足以让「取消」在几百毫秒内生效。
+  for (let start = 0; start < representatives.length; start += REFERENCE_CONCURRENCY) {
     if (isCancelled()) {
       break;
     }
-    const batch = hits.slice(start, start + REFERENCE_CONCURRENCY);
-    const answers = await Promise.all(batch.map((hit) => resolveHit(hit)));
+    const batch = representatives.slice(start, start + REFERENCE_CONCURRENCY);
+    const answers = await Promise.all(
+      batch.map(async (group) => {
+        const answer = await resolveHit(group.hit);
+        if (!answer) {
+          return undefined;
+        }
+        // 整组的引用点都算这个节点的发生点（供「×N」与悬停行号使用）
+        const sites: Array<{ uri: vscode.Uri; line: number; text: string }> = [];
+        for (const hit of group.hits) {
+          sites.push({ uri: hit.uri, line: hit.line, text: await lineTextOf(hit, textCache) });
+        }
+        answer.callSites = sites;
+        answer.callSite = sites[0];
+        return answer;
+      })
+    );
     // 按批内顺序合并，保证 callSite 取「第一次引用」的语义可复现（并发完成顺序不稳定）
     for (const answer of answers) {
       if (!answer) {
@@ -378,7 +415,17 @@ async function answersFromHits(
       const identity = `${answer.item.uri.toString()}#${answer.item.kind}#${answer.item.name}#${
         answer.item.selectionRange.start.line
       }`;
-      if (byKey.has(identity)) {
+      const existing = byKey.get(identity);
+      if (existing !== undefined) {
+        // 同一个外层函数被引用了多次（用户 2026-12-08）：不新增节点，
+        // 把这次的引用点并入它的 `callSites`（每个引用点一行，供「×N」与悬停使用）。
+        const sites = answer.callSites ?? (answer.callSite !== undefined ? [answer.callSite] : []);
+        if (sites.length > 0) {
+          existing.callSites = [
+            ...(existing.callSites ?? (existing.callSite !== undefined ? [existing.callSite] : [])),
+            ...sites,
+          ];
+        }
         continue;
       }
       byKey.set(identity, answer);
@@ -450,7 +497,7 @@ export async function resolveByReferences(
   if (limited.length >= 50 || resolveElapsed >= 200) {
     logInfo(
       `引用兜底：${limited.length} 个引用点 → ${answers.length} 个节点，` +
-        `耗时 ${resolveElapsed} ms（每批 ${REFERENCE_CONCURRENCY} 个并发）。`
+        `耗时 ${resolveElapsed} ms（按外层符号分组后，每批 ${REFERENCE_CONCURRENCY} 个并发）。`
     );
   }
   if (answers.length === 0 || isCancelled()) {

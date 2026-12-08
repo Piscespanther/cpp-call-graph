@@ -138,6 +138,12 @@ export interface PathQueryOptions {
    */
   readonly keepOnly?: boolean;
   /**
+   * 「按输入排序」（用户 2026-12-08 要求）：让「仅保留」出来的子集按查询里的**书写顺序**
+   * 从上到下排列（输入 `a, b, c` → 命中 a 的在最上，其次 b、c）。
+   * 默认 false = 沿用布局原有顺序（按树顺序）。
+   */
+  readonly orderByQuery?: boolean;
+  /**
    * 取该文件的名称行标签文字（`nameTagPrefix` + `nameTagSuffix`）。
    *
    * 由调用方注入：宿主手上有 `PathDisplayOptions`，能算出与 payload 完全相同的文字；
@@ -147,38 +153,108 @@ export interface PathQueryOptions {
 }
 
 /**
+ * 路径查询过滤器：除统一形状外，多带一个「命中的最小查询序号」。
+ *
+ * 序号用于「按输入排序」（用户 2026-12-08 要求）：输入 `a, b, c` 时，
+ * 命中最靠前那条查询的节点应当排在更上面。`NodeFilter` 是目录过滤共用的形状，
+ * 所以这里扩展一个方法而不是改那个接口。
+ */
+export interface PathQueryFilter extends NodeFilter {
+  /** 命中的最小查询序号（0 基）；未命中为 -1。 */
+  matchIndex(relativeFile: string): number;
+}
+
+/**
  * 编译成统一的节点过滤器（形状与目录过滤器相同，因此共用同一套裁剪规则）。
  *
  * `problems` 恒为空：查询永远「有效」，没有命中就是没有命中。
  */
-export function createPathQueryFilter(query: string, options: PathQueryOptions = {}): NodeFilter {
+export function createPathQueryFilter(
+  query: string,
+  options: PathQueryOptions = {}
+): PathQueryFilter {
   const regexps = compilePathQueries(query);
   const matchTag = options.matchTag === true || options.tagOnly === true;
   const tagOnly = options.tagOnly === true;
   const tagText = options.tagText;
-  const hit = (subject: string): boolean => {
+  const indexOf = (subject: string): number => {
     if (subject.length === 0 || regexps.length === 0) {
-      return false;
+      return -1;
     }
     const normalized = normalizeFolderPath(subject);
-    return regexps.some((regexp) => regexp.test(normalized));
+    for (let index = 0; index < regexps.length; index += 1) {
+      if (regexps[index].test(normalized)) {
+        return index;
+      }
+    }
+    return -1;
   };
   return {
     test(file: string): boolean {
+      return this.matchIndex(file) >= 0;
+    },
+    matchIndex(file: string): number {
       if (regexps.length === 0) {
-        return false;
+        return -1;
       }
-      if (!tagOnly && hit(file)) {
-        return true;
+      let best = -1;
+      if (!tagOnly) {
+        best = indexOf(file);
       }
-      if (matchTag && tagText !== undefined && hit(tagText(file))) {
-        return true;
+      if (matchTag && tagText !== undefined) {
+        const tagIndex = indexOf(tagText(file));
+        if (tagIndex >= 0 && (best < 0 || tagIndex < best)) {
+          best = tagIndex;
+        }
       }
-      return false;
+      return best;
     },
     activeCount: regexps.length,
     problems: [],
   };
+}
+
+/**
+ * 每个节点的「排序权重」= 它**子树里**命中的最小查询序号（越小越靠前）。
+ *
+ * 为什么取子树最小值：布局是按父→子递归摆放的，兄弟节点的上下顺序只由父节点的
+ * `children` 顺序决定。要让「命中 a 的子树」排在「命中 b 的子树」上面，
+ * 祖先节点自身往往不命中，必须把后代的序号**冒泡**上来。
+ * 没有任何命中的子树给 `Number.POSITIVE_INFINITY`（排在最后）。
+ */
+function subtreeMatchOrder<T extends { file: string; children: string[] }>(
+  nodes: Record<string, T>,
+  filter: PathQueryFilter
+): Map<string, number> {
+  const own = new Map<string, number>();
+  for (const [id, node] of Object.entries(nodes)) {
+    own.set(id, filter.matchIndex(node.file));
+  }
+  const order = new Map<string, number>();
+  const compute = (id: string, guard: Set<string>): number => {
+    const cached = order.get(id);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (guard.has(id) || nodes[id] === undefined) {
+      return Number.POSITIVE_INFINITY;
+    }
+    guard.add(id);
+    let best = own.get(id) ?? -1;
+    let value = best >= 0 ? best : Number.POSITIVE_INFINITY;
+    for (const child of nodes[id].children) {
+      const childOrder = compute(child, guard);
+      if (childOrder < value) {
+        value = childOrder;
+      }
+    }
+    order.set(id, value);
+    return value;
+  };
+  for (const id of Object.keys(nodes)) {
+    compute(id, new Set<string>());
+  }
+  return order;
 }
 
 /**
@@ -194,7 +270,7 @@ export function createPathQueryFilter(query: string, options: PathQueryOptions =
 function keepMatchingNodes<T extends { file: string; children: string[] }>(
   nodes: Record<string, T>,
   rootId: string,
-  filter: NodeFilter
+  filter: PathQueryFilter
 ): { nodes: Record<string, T>; hidden: number } {
   // 节点表只保证 `children`，没有 `parent` 字段 —— 反查表在这里现建一次（O(n)）。
   const parentOf = new Map<string, string>();
@@ -210,7 +286,7 @@ function keepMatchingNodes<T extends { file: string; children: string[] }>(
     kept.add(rootId);
   }
   for (const [id, node] of Object.entries(nodes)) {
-    if (!filter.test(node.file)) {
+    if (filter.matchIndex(node.file) < 0) {
       continue;
     }
     // 从命中节点往上把祖先链一并收进保留集；`guard` 防脏数据形成的环
@@ -240,6 +316,9 @@ function keepMatchingNodes<T extends { file: string; children: string[] }>(
  *   - **排除**（默认）：命中节点连同整棵子树隐藏 —— 规则见 `applyNodeFilter`；
  *   - **仅保留**（`keepOnly`）：只保留命中节点与它们到根的祖先链 —— 见 `keepMatchingNodes`。
  *
+ * `orderByQuery`（用户 2026-12-08 要求）：返回每个节点的排序权重，
+ * 让「仅保留」的子集按输入顺序从上到下排列；不开启时 `order` 为空表。
+ *
  * 空查询直接原样返回：没有过滤时不应为每个标签无效遍历整棵树。
  */
 export function applyPathQueryFilter<T extends { file: string; children: string[] }>(
@@ -247,13 +326,43 @@ export function applyPathQueryFilter<T extends { file: string; children: string[
   rootId: string,
   query: string,
   options: PathQueryOptions = {}
-): { nodes: Record<string, T>; hidden: number } {
+): { nodes: Record<string, T>; hidden: number; order: Map<string, number> } {
   const filter = createPathQueryFilter(query, options);
   if (filter.activeCount === 0) {
-    return { nodes, hidden: 0 };
+    return { nodes, hidden: 0, order: new Map<string, number>() };
   }
+  const order =
+    options.orderByQuery === true ? subtreeMatchOrder(nodes, filter) : new Map<string, number>();
   if (options.keepOnly === true) {
-    return keepMatchingNodes(nodes, rootId, filter);
+    return { ...keepMatchingNodes(nodes, rootId, filter), order };
   }
-  return applyNodeFilter(nodes, rootId, (node) => filter.test(node.file));
+  return {
+    ...applyNodeFilter(nodes, rootId, (node) => filter.test(node.file)),
+    order,
+  };
+}
+
+/**
+ * 按 `subtreeMatchOrder()` 的结果重排每个节点的 `children`（只影响上下顺序，不动数据）。
+ *
+ * 布局按 `children` 顺序纵向堆叠，所以这一步就是「按输入顺序从上到下」的全部实现；
+ * 权重相同的兄弟保持原有相对顺序（`Array.prototype.sort` 在 ES2019 起是稳定的）。
+ * 返回**新表**：不原地改 `nodes`（无过滤时 `nodes` 可能就是会话自己的记录）。
+ */
+export function orderNodesByMatch<T extends { children: string[] }>(
+  nodes: Record<string, T>,
+  order: Map<string, number>
+): Record<string, T> {
+  if (order.size === 0) {
+    return nodes;
+  }
+  const weightOf = (id: string): number => order.get(id) ?? Number.POSITIVE_INFINITY;
+  const result: Record<string, T> = {};
+  for (const [id, node] of Object.entries(nodes)) {
+    result[id] = {
+      ...node,
+      children: [...node.children].sort((a, b) => weightOf(a) - weightOf(b)),
+    };
+  }
+  return result;
 }

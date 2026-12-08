@@ -1074,6 +1074,7 @@ for (const id of [
   'btn-filter-tag',
   'btn-filter-tag-only',
   'btn-filter-keep',
+  'btn-filter-order',
   'path-filter-count',
 ]) {
   assert(searchHtml[0].includes(`id="${id}"`), `搜索栏缺少 #${id}`);
@@ -1484,6 +1485,7 @@ assert(
     'btn-filter-tag',
     'btn-filter-tag-only',
     'btn-filter-keep',
+    'btn-filter-order',
   ]) {
     const tag = new RegExp(`<button id="${id}"[^>]*>`).exec(htmlSource)?.[0] ?? '';
     assert(
@@ -1532,10 +1534,11 @@ for (const id of [
   'btn-search-full',
   'btn-search-prev',
   'btn-search-next',
-  // 临时过滤的三个开关：真实事件处理器也在这套桩上跑
+  // 临时过滤的四个开关：真实事件处理器也在这套桩上跑
   'btn-filter-tag',
   'btn-filter-tag-only',
   'btn-filter-keep',
+  'btn-filter-order',
 ]) {
   const button = createElement('button');
   button.setAttribute('id', id);
@@ -6560,6 +6563,79 @@ setTimeout(() => {
   console.log('OK: 名称/路径不截断（方框按文字加宽），数字省略标记已删除、悬停仍区分原因');
 }
 
+// ------------------------------------------------ 同一调用者内多次调用：名称后「×N」+ 悬停行号（用户 2026-12-08）
+{
+  // 宿主把同一父节点下的多次调用聚合进 `callSiteCount` / `callSiteLines`，
+  // webview 只负责：次数 >1 时名字后面挂 ` ×N`、悬停里列出次数与行号。
+  const nodes = {
+    r: {
+      id: 'r',
+      name: 'caller',
+      file: 'a.c',
+      line: 1,
+      direction: 'callers',
+      depth: 0,
+      isCycle: false,
+      children: ['c'],
+      loaded: true,
+      canExpand: false,
+      kind: 'function',
+    },
+    c: {
+      id: 'c',
+      name: 'callee',
+      file: 'b.c',
+      line: 2,
+      direction: 'callers',
+      depth: 1,
+      isCycle: false,
+      children: [],
+      parent: 'r',
+      loaded: true,
+      canExpand: false,
+      kind: 'function',
+      callSiteCount: 2,
+      callSiteLines: [20, 22],
+    },
+  };
+  const boxes = createLayout(nodes, 'r').boxes;
+  sendToWebview({
+    type: 'sessionUpdate',
+    session: {
+      id: 'multi-call',
+      title: '多次调用',
+      description: '',
+      direction: 'callers',
+      engineLabel: 'clangd',
+      rootId: 'r',
+      nodes,
+      edges: [{ id: 'e', from: 'c', to: 'r', depth: 1 }],
+      boxes,
+      collapsedCount: 0,
+    },
+  });
+  flushFrames();
+  const group = nodesGroup.children.find((child) => child.getAttribute('data-node') === 'c');
+  assert(group !== undefined, '多次调用用例应当渲染出 c 的方框');
+  const callCount = group
+    .querySelectorAll('*')
+    .find(
+      (element) =>
+        element.tagName === 'tspan' && String(element.getAttribute('class') ?? '').includes('call-count')
+    );
+  assert(
+    callCount !== undefined && String(callCount.textContent) === ' ×2',
+    `名称后应当有「 ×2」，实际 ${JSON.stringify(String(callCount?.textContent ?? ''))}`
+  );
+  const title = group.children.find((element) => element.tagName === 'title');
+  const tooltip = String(title?.textContent ?? '');
+  assert(
+    /调用\/引用 2 次/.test(tooltip) && /20、22/.test(tooltip),
+    `悬停应当列出次数与两处行号，实际 ${JSON.stringify(tooltip)}`
+  );
+  log('当前调用者内多次调用：方框显示「 ×2」，悬停列出第 20、22 行');
+}
+
 // ------------------------------------------------ 相机：展开/收起后的滚动（0.22 需求 2/3/4）
 //
 // ① 收起某级后把它滚到视口垂直中央；② 右边缘再展开时内容整体左移、完整露出新一级；
@@ -7968,6 +8044,37 @@ setTimeout(() => {
   tagButton.dispatch('click', {}); // 收尾：把「包含标签」也关掉，回到都关的状态
   posted.length = 0;
 
+  // ⑦b 「输入序」（用户 2026-12-08）：只影响「仅保留」后子集的排序，独立开关
+  const orderButton = byId.get('btn-filter-order');
+  assert(orderButton !== undefined, '桩里缺少「输入序」开关（#btn-filter-order）');
+  orderButton.dispatch('click', {});
+  const orderMessage = filterMessages().pop();
+  assert(
+    orderMessage !== undefined &&
+      orderMessage.orderByQuery === true &&
+      orderMessage.keepOnly === false &&
+      orderMessage.matchTag === false &&
+      orderMessage.tagOnly === false,
+    `点「输入序」应当只翻转 orderByQuery（不动其它开关），实际 ${JSON.stringify(orderMessage)}`
+  );
+  assert(
+    orderButton.classList.contains('on') && orderButton.getAttribute('aria-pressed') === 'true',
+    '「输入序」按下后应当点亮并同步 aria-pressed'
+  );
+  // 与「仅保留」可叠加
+  posted.length = 0;
+  keepButton.dispatch('click', {});
+  const bothOn = filterMessages().pop();
+  assert(
+    bothOn !== undefined && bothOn.keepOnly === true && bothOn.orderByQuery === true,
+    `「输入序」应当能与「仅保留」同时开启，实际 ${JSON.stringify(bothOn)}`
+  );
+  posted.length = 0;
+  // 收尾：把「仅保留」「输入序」都关掉，回到四个开关全灭的初态（下面的 init 用例从这儿开始）
+  keepButton.dispatch('click', {});
+  orderButton.dispatch('click', {});
+  posted.length = 0;
+
   // 面板重建：两个开关随 init 还原（宿主那一份是唯一真相）
   posted.length = 0;
   sendToWebview({
@@ -7987,6 +8094,39 @@ setTimeout(() => {
   assert(
     !keepButton.classList.contains('on'),
     'init 没带 keepOnly 字段时「仅保留」应当保持熄灭（默认=排除），不能被上一次的状态残留点亮'
+  );
+  // 「输入序」也随 init 还原（此刻它是开着的：上面点了它、没有关）
+  sendToWebview({
+    type: 'init',
+    sessions: [filterSession(2)],
+    summaries: [{ id: 'filter-check', title: '临时过滤检查', description: '', direction: 'callers' }],
+    activeId: 'filter-check',
+    pathFilterQuery: 'deepdir',
+    pathFilterMatchTag: false,
+    pathFilterTagOnly: false,
+    pathFilterKeepOnly: false,
+    pathFilterOrderByQuery: false,
+  });
+  flushFrames();
+  assert(
+    !orderButton.classList.contains('on') && orderButton.getAttribute('aria-pressed') === 'false',
+    'init 带 pathFilterOrderByQuery=false 时「输入序」必须熄灭（开关状态只认宿主那一份）'
+  );
+  sendToWebview({
+    type: 'init',
+    sessions: [filterSession(2)],
+    summaries: [{ id: 'filter-check', title: '临时过滤检查', description: '', direction: 'callers' }],
+    activeId: 'filter-check',
+    pathFilterQuery: 'deepdir',
+    pathFilterMatchTag: false,
+    pathFilterTagOnly: false,
+    pathFilterKeepOnly: true,
+    pathFilterOrderByQuery: true,
+  });
+  flushFrames();
+  assert(
+    orderButton.classList.contains('on') && keepButton.classList.contains('on'),
+    'init 应当同时还原「按输入排序」与「仅保留」两个开关'
   );
   // 「仅保留」也随 init 还原（与两个标签开关各自独立）
   sendToWebview({

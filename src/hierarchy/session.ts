@@ -100,6 +100,9 @@ export function pathCloseness(parentFile: string, childFile: string): number {
  *
  * 只动顺序，不动数据；布局按 `children` 的顺序纵向堆叠，所以这里就是最终的上下顺序。
  */
+/** 「×N」角标最多记多少条行号（再多的只保留计数，避免 payload 膨胀）。 */
+const CALL_SITE_LINES_CAP = 20;
+
 export function arrangeByProximity(
   parentFile: string,
   childIds: string[],
@@ -454,8 +457,29 @@ export class CallSession {
       const id = isCycle
         ? `${node.id}${ID_SEPARATOR}cycle@${key}@${result.item.selectionRange.start.line}`
         : `${node.id}${ID_SEPARATOR}${key}`;
+      const sites =
+        result.callSites ?? (result.callSite !== undefined ? [result.callSite] : []);
       // 同一个 id 只可能来自同一份结果（id 由 key 决定），已在图里就只补一条父子边。
       if (this.nodes.has(id)) {
+        // 同一父节点下重复出现 =「同一个函数里调用了多次」（用户 2026-12-08）：
+        // 不新增方框，把次数与行号累加到已有节点上。
+        // ⚠️ 只累加**同一父节点**的：同一个节点挂在两个父节点下时，
+        // 各自的行号没有可比性，混在一起会得出一个不存在的次数。
+        const existing = this.nodes.get(id);
+        if (existing && existing.parent === node.id && sites.length > 0) {
+          const previous =
+            existing.callSiteCount ?? (existing.callSite !== undefined ? 1 : 0);
+          const next = previous + sites.length;
+          if (next > 1) {
+            existing.callSiteCount = next;
+            const merged = [
+              ...(existing.callSiteLines ??
+                (existing.callSite !== undefined ? [existing.callSite.line] : [])),
+              ...sites.map((site) => site.line + 1),
+            ];
+            existing.callSiteLines = [...new Set(merged)].slice(0, CALL_SITE_LINES_CAP);
+          }
+        }
         if (!node.children.includes(id)) {
           node.children.push(id);
         }
@@ -467,13 +491,20 @@ export class CallSession {
         detail: result.detail ?? result.item.detail,
         file: relativeFile(result.item.uri),
         line: result.item.selectionRange.start.line + 1,
-        callSite: result.callSite
+        callSite: sites[0]
           ? {
-              file: relativeFile(result.callSite.uri),
-              line: result.callSite.line + 1,
-              text: result.callSite.text,
+              file: relativeFile(sites[0].uri),
+              line: sites[0].line + 1,
+              text: sites[0].text,
             }
           : undefined,
+        // 同一个结果里自带多处调用点（语言服务一次给出多个 fromRanges）时直接记上
+        ...(sites.length > 1
+          ? {
+              callSiteCount: sites.length,
+              callSiteLines: sites.slice(0, CALL_SITE_LINES_CAP).map((site) => site.line + 1),
+            }
+          : {}),
         direction: this.direction,
         depth: node.depth + 1,
         isCycle,

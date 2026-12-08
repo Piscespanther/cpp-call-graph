@@ -118,6 +118,9 @@ const calleesOf = {
   isOdd: [{ to: 'isEven', line: 11, text: 'return n == 0 ? 0 : isEven(n - 1);' }],
   compute: [
     { to: 'leafAdd', line: 19, text: 'int sum = leafAdd(x, 1);' },
+    // 同一个函数体内**第二次**调用 leafAdd（用户 2026-12-08 的「×N」用例）：
+    // 它不新增方框，只让那个方框带上 callSiteCount = 2。
+    { to: 'leafAdd', line: 21, text: 'int sum2 = leafAdd(x, 2);' },
     { to: 'isEven', line: 20, text: 'if (isEven(sum)) {' },
   ],
   main: [
@@ -156,6 +159,24 @@ class Range {
   constructor(start, end) {
     this.start = start;
     this.end = end;
+  }
+
+  /**
+   * 与真实 `vscode.Range.contains()` 同口径（含端点按 VS Code 规则处理）。
+   *
+   * 桩里原先没有这个方法，而 `innermostSymbol()`（引用兜底的分组依据）会调用它 ——
+   * 缺了就只能走到 catch/undefined，分组永远退化成逐点询问。
+   */
+  contains(positionOrRange) {
+    const point = positionOrRange.start ? positionOrRange.start : positionOrRange;
+    const endPoint = positionOrRange.end ? positionOrRange.end : positionOrRange;
+    const afterStart =
+      this.start.line < point.line ||
+      (this.start.line === point.line && this.start.character <= point.character);
+    const beforeEnd =
+      endPoint.line < this.end.line ||
+      (endPoint.line === this.end.line && endPoint.character <= this.end.character);
+    return afterStart && beforeEnd;
   }
 }
 
@@ -303,6 +324,10 @@ const vscodeStub = {
         const name = args[0]?.name;
         const calls = callersOf[name] ?? [];
         return answerOf(calls);
+      }
+      if (id === 'vscode.executeDocumentSymbolProvider') {
+        captured.symbolCalls = (captured.symbolCalls ?? 0) + 1;
+        return documentSymbols;
       }
       if (id === 'vscode.executeReferenceProvider') {
         captured.referenceCalls += 1;
@@ -492,7 +517,10 @@ const vscodeStub = {
         uri: arg,
         lineCount: 100,
         lineAt: (line) => ({
-          text: `    // 第 ${line + 1} 行的调用`,
+          // 光标处的标识符要与「调用层级认出的符号」一致（见 prefersReferences）：
+          // 这里让每一行都包含当前查询的符号名，模拟「光标停在函数名上」的真实场景。
+          // 末尾仍保留「第 N 行的调用」，供 callSite.text 的用例使用。
+          text: `    ${currentRootName}(${line + 1});  // 第 ${line + 1} 行的调用`,
           lineNumber: line,
         }),
       });
@@ -564,6 +592,12 @@ const macroLines = [
 const macroOwnerByLine = { 5: 'compute', 10: 'main' };
 /** 引用场景：'call' = 普通调用层级；'macro' = 语言服务给宏引用；'macroText' = 只给文本搜索。 */
 let referenceScenario = 'call';
+/**
+ * 可配置的文档符号树（默认空）。
+ * 引用兜底会先用它把引用点按「所在的函数」分组，再每组问一次 prepareCallHierarchy ——
+ * 传入符号后就能断言「请求数 = 分组数」，而不是随引用点个数线性增长。
+ */
+let documentSymbols = [];
 /** 置为 true 时 `provideIncomingCalls` 永不返回（验证展开超时，见"语言服务挂住"用例）。 */
 let hangExpand = false;
 /**
@@ -866,7 +900,10 @@ async function main() {
     document: {
       languageId: 'cpp',
       uri: vscodeStub.Uri.file(PROJ + '\\demo.cpp'),
-      lineAt: (line) => ({ text: 'int isEven(int n)', lineNumber: line }),
+      // 光标处的标识符必须与 currentRootName 一致：扩展会用 `wordAt(文档, 光标)`
+      // 判断「是不是在非可调用符号的使用处」（见 prefersReferences），
+      // 写死一个别的名字会让每次查询都误走引用兜底。
+      lineAt: (line) => ({ text: `int ${currentRootName}(int n) {`, lineNumber: line }),
       lineCount: 100,
     },
     selection: { active: new Position(10, 8) },
@@ -985,29 +1022,49 @@ async function main() {
     '切换标签没有补发该标签的图（会导致切换后空白）'
   );
 
-  // 7) 没有调用关系时不建标签页
+  // 7) 没有调用关系时**也要**开标签页，只显示它自己（用户 2026-12-08 要求）
   currentRootName = 'noCaller';
+  const beforeEmpty = captured.posted.length;
   await registered.get('cppCallGraph.showCallers')();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   let latest = [...captured.posted].reverse().find((m) => m.type === 'update');
-  assert(latest.sessions.length === 3, `无结果时不应新增标签，实际 ${latest.sessions.length}`);
+  assert(
+    latest.sessions.length === 4,
+    `无结果时也要新增一个标签（只显示根），实际 ${latest.sessions.length} 个`
+  );
+  const emptySession = captured.posted
+    .slice(beforeEmpty)
+    .reverse()
+    .find((m) => m.type === 'sessionUpdate' && m.session)?.session;
+  assert(emptySession !== undefined, '无结果时应当下发该标签的图（而不是只有摘要）');
+  assert(
+    Object.keys(emptySession.nodes).length === 1 &&
+      emptySession.nodes[emptySession.rootId] !== undefined,
+    `无结果的标签应当只含根节点，实际 ${Object.keys(emptySession.nodes).length} 个节点`
+  );
+  assert(
+    emptySession.nodes[emptySession.rootId].loaded === true,
+    '无结果的根节点应当标记为「已加载」（不再显示可展开的 +）'
+  );
 
   // 8) 关闭一个标签：其它还在
   const ids = latest.sessions.map((s) => s.id);
   fake.send({ type: 'closeTab', id: ids[0] });
   await new Promise((resolve) => setTimeout(resolve, 50));
   latest = [...captured.posted].reverse().find((m) => m.type === 'update');
-  assert(latest.sessions.length === 2, `关闭一个后应剩 2 个标签，实际 ${latest.sessions.length}`);
+  assert(latest.sessions.length === 3, `关闭一个后应剩 3 个标签，实际 ${latest.sessions.length}`);
   assert(
     captured.contextKeys.get('cppCallGraph.hasSessions') !== false,
     '还有标签时不应把视图收起来'
   );
 
-  // 9) 关掉最后一个标签 → 收起面板视图（hasSessions=false）
-  fake.send({ type: 'closeTab', id: latest.sessions[0].id });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  latest = [...captured.posted].reverse().find((m) => m.type === 'update');
-  assert(latest.sessions.length === 1, `应剩 1 个标签，实际 ${latest.sessions.length}`);
+  // 9) 逐个关掉，直到最后一个 → 收起面板视图（hasSessions=false）
+  for (const expected of [2, 1]) {
+    fake.send({ type: 'closeTab', id: latest.sessions[0].id });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    latest = [...captured.posted].reverse().find((m) => m.type === 'update');
+    assert(latest.sessions.length === expected, `应剩 ${expected} 个标签，实际 ${latest.sessions.length}`);
+  }
 
   fake.send({ type: 'closeTab', id: latest.sessions[0].id });
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1814,6 +1871,36 @@ async function main() {
         visibleIds('bbb, ccc', { keepOnly: true })
     );
 
+    // ---- ①c 「按输入排序」（用户 2026-12-08）：输入 a,b,c → 命中 a 的排最上 ----
+    const orderOf = (query, options) =>
+      layoutApi.applyPathQueryFilter(synthNodes, 'root', query, options).order;
+    const ranked = orderOf('ccc, aaa', { keepOnly: true, orderByQuery: true });
+    assert(
+      ranked.get('c') === 0,
+      `命中第一条查询的节点权重应为 0，实际 ${ranked.get('c')}`
+    );
+    assert(
+      ranked.get('a') === 1 && ranked.get('d') === 1,
+      `命中第二条查询（及其子树）的权重应为 1，实际 a=${ranked.get('a')} d=${ranked.get('d')}`
+    );
+    assert(
+      ranked.get('b') === Number.POSITIVE_INFINITY,
+      `未命中的节点权重应为无穷（排最后），实际 ${ranked.get('b')}`
+    );
+    assert(
+      orderOf('ccc, aaa', { keepOnly: true }).size === 0,
+      '不开启「按输入排序」时不应当计算权重表（order 应为空）'
+    );
+    // 兄弟重排：children 原顺序 a,b,c,d；权重 c=0、a=1、d=1、b=∞
+    const reordered = layoutApi.orderNodesByMatch(
+      { root: { children: ['a', 'b', 'c', 'd'] }, a: { children: [] }, b: { children: [] }, c: { children: [] }, d: { children: [] } },
+      ranked
+    );
+    assert(
+      reordered.root.children.join(',') === 'c,a,d,b',
+      `重排后应为 c,a,d,b（权重相同的保持原相对顺序），实际 ${reordered.root.children.join(',')}`
+    );
+
     // ---- ② 两个开关的端到端：夹具挪进子目录，锚点 `(lib)` 产生名称行标签 ----
     // 根 leafAdd 的调用者链：leafAdd ← compute → main（初始只取到已加载的那几层）。
     // 三个文件都放进 `lib/`，因此锚点 `(lib)` 会给每个方框一个 `[lib] → ` 的名称行标签。
@@ -1940,6 +2027,42 @@ async function main() {
       `「按标签保留」应当全部留下（${baseCount} 个且不报隐藏），实际留下 ` +
         `${Object.keys(keepTagPayload.nodes).length} 个 / filteredCount=${keepTagPayload.filteredCount}`
     );
+
+    // ---- ②c 「按输入排序」端到端：输入 main, compute → main 排在上面 ----
+    const idByName = (name) =>
+      Object.values(base.nodes).find((node) => node.name === name)?.id;
+    const mainId = idByName('main');
+    const computeId = idByName('compute');
+    assert(
+      mainId !== undefined && computeId !== undefined,
+      '排序用例需要 main 与 compute 两个节点（夹具变了要一起改）'
+    );
+    const orderedPayload = await withFilter({
+      query: 'main, compute',
+      keepOnly: true,
+      orderByQuery: true,
+    });
+    const orderedChildren = orderedPayload.nodes[orderedPayload.rootId].children;
+    assert(
+      orderedChildren[0] === mainId && orderedChildren[1] === computeId,
+      `「输入序」下 root 的子节点应当按输入顺序（main 在前），实际 ${JSON.stringify(
+        orderedChildren.map((id) => orderedPayload.nodes[id]?.name)
+      )}`
+    );
+    assert(
+      orderedPayload.boxes[mainId].y < orderedPayload.boxes[computeId].y,
+      `「输入序」要体现在坐标上：main 的 y 应小于 compute（实际 ${orderedPayload.boxes[mainId].y} vs ${orderedPayload.boxes[computeId].y}）`
+    );
+    // 关掉排序：顺序回到布局原有顺序（与上面不同即证明开关真的起作用）
+    const plainPayload = await withFilter({
+      query: 'main, compute',
+      keepOnly: true,
+      orderByQuery: false,
+    });
+    assert(
+      plainPayload.nodes[plainPayload.rootId].children.join(',') !== orderedChildren.join(','),
+      '关掉「输入序」后子节点顺序应当回到布局原顺序（若相同则开关没有生效）'
+    );
     // 日志里要能看出是「仅保留」这一档（否则排障时分不清两种模式）
     const keepLogPayload = await withFilter({ query: 'compute', keepOnly: true });
     assert(
@@ -2024,6 +2147,44 @@ async function main() {
         `标签开关三档：都关 = 0 命中、包含标签 = ${baseCount - 1} 个、仅标签对纯路径命中 = 0 个；` +
         `「仅保留」按 compute 只剩 2 个（隐藏 ${keepPayload.filteredCount}）、按标签保留则一个不隐藏；` +
         `多条查询与标签匹配叠加；三个开关随 init 还原且只活在内存里`
+    );
+  }
+
+  // ---- 同一个函数体内多次调用：合并成一个方框 + 「×N」与行号（用户 2026-12-08）----
+  {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await registered.get('cppCallGraph.closeAllTabs')();
+    await wait(40);
+    currentRootName = 'compute';
+    captured.posted.length = 0;
+    await registered.get('cppCallGraph.showCallees')();
+    await wait(120);
+    const payload = [...captured.posted].reverse().find((m) => m.type === 'sessionUpdate')
+      ?.session;
+    assert(payload !== undefined, '多次调用用例需要一份 sessionUpdate');
+    const leaves = Object.values(payload.nodes).filter((node) => node.name === 'leafAdd');
+    assert(
+      leaves.length === 1,
+      `同一目标被调用两次也只应有一个方框，实际 ${leaves.length} 个`
+    );
+    const leaf = leaves[0];
+    assert(
+      leaf.callSiteCount === 2,
+      `同一调用者内调用两次应当记「×2」，实际 ${JSON.stringify(leaf.callSiteCount)}`
+    );
+    assert(
+      Array.isArray(leaf.callSiteLines) && leaf.callSiteLines.join(',') === '20,22',
+      `两处调用的行号应为 20、22（1 基），实际 ${JSON.stringify(leaf.callSiteLines)}`
+    );
+    const once = Object.values(payload.nodes).find((node) => node.name === 'isEven');
+    assert(
+      once !== undefined && once.callSiteCount === undefined,
+      '只调用一次的方框不应带次数（避免每个框都挂 ×1）'
+    );
+    console.log(
+      `诊断: 同一函数内多次调用 —— leafAdd 显示 ×${leaf.callSiteCount}（行 ${leaf.callSiteLines.join(
+        '、'
+      )}），只调用一次的 isEven 不带角标`
     );
   }
 
@@ -2452,6 +2613,73 @@ async function main() {
     console.log(
       `OK: 宏（无调用层级）改走引用查找 —— 根 ${payload.title}，第一层是引用点所在的函数；` +
         `语言服务无引用时退到文本搜索并标注来源`
+    );
+  }
+
+  // 13b) 使用处（非可调用符号）：光标词 ≠ 调用层级认出的符号 → 先走引用查找
+  //      （用户 2026-12-08 第 1 条：枚举成员 / 宏 / 字段这类符号在**使用处**点也要出图）
+  {
+    const useSiteEditor = {
+      document: {
+        languageId: 'cpp',
+        uri: vscodeStub.Uri.file(PROJ + '\\enum.cpp'),
+        lineCount: 12,
+        lineAt: (line) => ({
+          text: line === 3 ? '    Color::Red;' : '',
+          lineNumber: line,
+        }),
+      },
+      // 光标停在 `Red` 上（第 4 行第 12 列）
+      selection: { active: new Position(3, 11) },
+    };
+    vscodeStub.window.activeTextEditor = useSiteEditor;
+    // `call` 场景：prepareCallHierarchy 会返回 currentRootName 对应的可调用符号 ——
+    // 正是「光标在枚举成员上、调用层级却认出外层函数」的真机情形。
+    referenceScenario = 'call';
+    // 调用层级在这里会认出**外层函数** compute —— 正是旧版把它当根、画出无关图的原因
+    currentRootName = 'compute';
+    // 三个引用点分布在两个文件里（demo.cpp 两处、other.cpp 一处）：
+    // 给了符号树之后应当只问 2 次 prepareCallHierarchy，而不是 3 次（分组去重）。
+    documentSymbols = [
+      {
+        name: 'compute',
+        detail: '',
+        kind: 11,
+        range: ranges.make(0, 0, 200, 0),
+        selectionRange: ranges.make(10, 0, 10, 8),
+      },
+    ];
+    captured.prepareCalls = 0;
+    captured.outputLines.length = 0;
+    captured.posted.length = 0;
+    await registered.get('cppCallGraph.showCallers')();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const payload = lastSessionPayload();
+    assert(payload !== undefined, '使用处（枚举成员）也应当能建出标签页');
+    assert(
+      payload.title === 'Red',
+      `根应当取光标处的符号 Red，而不是外层函数，实际 ${JSON.stringify(payload.title)}`
+    );
+    assert(
+      captured.outputLines.some((line) => /光标处不是可调用符号/.test(line)),
+      '应当在外发日志里说明「先走引用查找」的原因'
+    );
+    const kids = Object.values(payload.nodes).filter((node) => node.depth === 1);
+    assert(
+      kids.length === 1 && kids[0].callSiteCount === 3,
+      `三处引用应合并为一个节点并记「×3」，实际 ${JSON.stringify(
+        kids.map((node) => [node.name, node.callSiteCount])
+      )}`
+    );
+    assert(
+      captured.prepareCalls === 3,
+      `应当是「命令入口解析 1 次 + 两个文件各 1 次分组查询 = 3 次」` +
+        `（未分组时要 1 + 3 = 4 次），实际 ${captured.prepareCalls} 次`
+    );
+    documentSymbols = [];
+    console.log(
+      `OK: 使用处的枚举成员 Red → 引用查找建页（3 处引用合并为 1 个节点，记 ×${kids[0].callSiteCount}；` +
+        `分组后 prepareCallHierarchy 只调用 ${captured.prepareCalls} 次）`
     );
   }
 

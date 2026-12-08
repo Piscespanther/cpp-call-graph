@@ -539,10 +539,11 @@ export async function fetchCallsDetailed(
         item
       )) ?? [];
     return Promise.all(
-      incoming.map(async (call) => ({
-        item: call.from,
-        callSite: await callSiteOf(call.from.uri, call.fromRanges?.[0]),
-      }))
+      incoming.map(async (call) => {
+        // 一次性取回**全部** fromRanges：同一调用者里可能调用了多次（用户 2026-12-08 要求）
+        const callSites = await callSitesOf(call.from.uri, call.fromRanges ?? []);
+        return { item: call.from, callSite: callSites[0], callSites };
+      })
     );
   }
   const outgoing =
@@ -551,10 +552,10 @@ export async function fetchCallsDetailed(
       item
     )) ?? [];
   return Promise.all(
-    outgoing.map(async (call) => ({
-      item: call.to,
-      callSite: await callSiteOf(item.uri, call.fromRanges?.[0]),
-    }))
+    outgoing.map(async (call) => {
+      const callSites = await callSitesOf(item.uri, call.fromRanges ?? []);
+      return { item: call.to, callSite: callSites[0], callSites };
+    })
   );
 }
 
@@ -562,30 +563,42 @@ export interface DetailedCall {
   item: vscode.CallHierarchyItem;
   /** 调用点：发生在 uri 的哪个位置，以及那一行源码。 */
   callSite?: { uri: vscode.Uri; line: number; text: string };
+  /** 同一关系在这一层的**全部**调用点（至少 1 条；空表示语言服务没给位置）。 */
+  callSites?: Array<{ uri: vscode.Uri; line: number; text: string }>;
 }
 
-async function callSiteOf(
+/**
+ * 把一组 `fromRanges` 换算成调用点列表。
+ *
+ * 文档**只读一次**：同一调用者内的多次调用几乎总在同一个文件里，
+ * 逐条 `openTextDocument` 会把「多次调用」这个场景的开销放大成线性。
+ */
+async function callSitesOf(
   uri: vscode.Uri,
-  range: vscode.Range | undefined
-): Promise<DetailedCall['callSite']> {
-  if (!range) {
-    return undefined;
+  ranges: readonly vscode.Range[]
+): Promise<Array<{ uri: vscode.Uri; line: number; text: string }>> {
+  if (ranges.length === 0) {
+    return [];
   }
+  let lineTexts: string[] | undefined;
   try {
     // 优先复用已打开的文档，避免为了拿一行文字就打开编辑器。
     const open = vscode.workspace.textDocuments.find(
       (document) => document.uri.toString() === uri.toString()
     );
     const document = open ?? (await vscode.workspace.openTextDocument(uri));
-    const line = range.start.line;
-    const text =
-      line >= 0 && line < document.lineCount
-        ? document.lineAt(line).text.trim().slice(0, 160)
-        : '';
-    return { uri, line, text };
+    lineTexts = [];
+    for (let line = 0; line < document.lineCount; line += 1) {
+      lineTexts.push(document.lineAt(line).text.trim().slice(0, 160));
+    }
   } catch {
-    return { uri, line: range.start.line, text: '' };
+    lineTexts = undefined;
   }
+  return ranges.map((range) => {
+    const line = range.start.line;
+    const text = lineTexts?.[line] ?? '';
+    return { uri, line, text };
+  });
 }
 
 /** 当前工作区是否已经有 compile_commands.json / compile_flags.txt（clangd 的索引前提）。 */

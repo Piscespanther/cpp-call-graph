@@ -43,6 +43,10 @@ interface GraphNode {
   file: string;
   line: number;
   callSite?: CallSite;
+  /** 同一调用者里出现几次（>1 时名称后显示 ×N）；由宿主聚合，见 graphTypes.GraphNode。 */
+  callSiteCount?: number;
+  /** 各次发生的行号（1 基，最多若干条），供悬停列出。 */
+  callSiteLines?: number[];
   direction: Direction;
   depth: number;
   isCycle: boolean;
@@ -148,6 +152,8 @@ interface InitMessage {
   pathFilterTagOnly?: boolean;
   /** 过滤是否**只保留**命中项（「仅保留」）；缺省 = 排除命中项。 */
   pathFilterKeepOnly?: boolean;
+  /** 「仅保留」出来的子集是否按输入顺序排列（「输入序」）。 */
+  pathFilterOrderByQuery?: boolean;
   /**
    * 宿主手里的**收起状态**（按标签）。面板重建或可见性变化时，本地的收起表会被清空，
    * 而宿主的仍在按它算坐标（收起的子树没有坐标、不占高度）—— 不下发就会出现
@@ -473,6 +479,17 @@ function nodeLocText(node: GraphNode): string {
 }
 
 /**
+ * 名称后面的「×N」（用户 2026-12-08）：「同一调用者里调用了 3 次」时显示 ` ×3`。
+ *
+ * 只算**同一层内合并到同一个方框**的次数（宿主聚合后的 `callSiteCount`），不是全局调用次数；
+ * 次数为 1 时不显示，避免每个框都挂一个 `×1`。
+ */
+function callCountText(node: GraphNode): string {
+  const count = node.callSiteCount ?? 0;
+  return count > 1 ? ` ×${count}` : '';
+}
+
+/**
  * 量一段文字的渲染宽度。
  *
  * **必须把探测节点插进文档**：对游离（未 attach）的 SVG 文字，浏览器里
@@ -605,7 +622,7 @@ function measureTextWidth(text: string, fontSize: number, bold: boolean): number
 function measureBoxWidth(node: GraphNode): number {
   // 名称行可能带路径标签（设置 `cppCallGraph.nameFolderTag`）：实测宽必须与宿主估宽、与真实
   // 渲染三者同口径 —— 漏掉标签，方框就会窄到压住标签。
-  const nameLine = `${node.nameTagPrefix ?? ''}${nodeNameText(node)}${node.nameTagSuffix ?? ''}`;
+  const nameLine = `${node.nameTagPrefix ?? ''}${nodeNameText(node)}${node.nameTagSuffix ?? ''}${callCountText(node)}`;
   const nameWidth = measureTextWidth(nameLine, NAME_FONT_SIZE, true);
   // 关掉「显示路径」时方框只按名称算宽 —— 否则右边会空出一整块（路径那一行的宽度）
   const locWidth = state.showLocation
@@ -1755,6 +1772,14 @@ function renderNode(
   }
   group.appendChild(nameText);
 
+  // 「×N」：同一调用者里出现多次时挂在名字后面（用户 2026-12-08）
+  const countText = callCountText(node);
+  if (countText.length > 0) {
+    const countSpan = svg('tspan', { class: 'call-count' });
+    countSpan.textContent = countText;
+    nameText.appendChild(countSpan);
+  }
+
   // 「文件路径:行号」那一行由设置控制：关掉后每个方框里只有元素名
   if (state.showLocation) {
     const locText = svg('text', { x: TEXT_X, y: LOC_BASELINE, class: 'loc' });
@@ -1950,6 +1975,17 @@ function buildSignShape(mode: ExpanderMode): SVGGElement {
 /** 悬停提示：只保留函数名、完整路径、位置行数。 */
 function buildTooltip(node: GraphNode): string {
   const lines = [node.name, `${node.file}:${node.line}`];
+  // 同一调用者里调用了多次（用户 2026-12-08）：方框上显示 ×N，悬停里列出具体行号
+  const times = node.callSiteCount ?? 0;
+  if (times > 1) {
+    const where = (node.callSiteLines ?? []).join('、');
+    lines.push(
+      `在这里被调用/引用 ${times} 次` +
+        (where.length > 0
+          ? `：第 ${where} 行` + (times > (node.callSiteLines?.length ?? 0) ? ' …' : '')
+          : '')
+    );
+  }
   // 省略条数除了这里的文字，方框右下角还有个可见标记（见 buildOmittedMark）。
   // ⚠️ 两种原因必须分开写：合并成一个数字，用户不知道该调 maxChildrenPerNode 还是 maxLayoutNodes。
   const total = node.omitted ?? 0;
@@ -3621,6 +3657,10 @@ const pathFilterTagOnlyButtonEl = document.getElementById(
 ) as HTMLButtonElement | null;
 /** 「仅保留」：翻转处置方式 —— 只留下命中项（与「包含标签 / 仅标签」正交，可叠加）。 */
 const pathFilterKeepButtonEl = document.getElementById('btn-filter-keep') as HTMLButtonElement | null;
+/** 「输入序」：仅保留模式下，子集按输入顺序从上到下排列。 */
+const pathFilterOrderButtonEl = document.getElementById(
+  'btn-filter-order'
+) as HTMLButtonElement | null;
 
 /**
  * 三个开关的当前取值。与查询一样是**临时**状态：不进设置，但随 `init` 一起还原。
@@ -3632,6 +3672,7 @@ const pathFilterKeepButtonEl = document.getElementById('btn-filter-keep') as HTM
 let pathFilterMatchTag = false;
 let pathFilterTagOnly = false;
 let pathFilterKeepOnly = false;
+let pathFilterOrderByQuery = false;
 
 /** 输入防抖（毫秒）：宿主每个查询都要重算所有标签的布局，逐字符发会让大图明显卡顿。 */
 const PATH_FILTER_DEBOUNCE_MS = 200;
@@ -3646,6 +3687,8 @@ function syncPathFilterToggles(): void {
   pathFilterTagOnlyButtonEl?.setAttribute('aria-pressed', String(pathFilterTagOnly));
   pathFilterKeepButtonEl?.classList.toggle('on', pathFilterKeepOnly);
   pathFilterKeepButtonEl?.setAttribute('aria-pressed', String(pathFilterKeepOnly));
+  pathFilterOrderButtonEl?.classList.toggle('on', pathFilterOrderByQuery);
+  pathFilterOrderButtonEl?.setAttribute('aria-pressed', String(pathFilterOrderByQuery));
 }
 
 /**
@@ -3664,6 +3707,7 @@ function postPathFilter(query: string, immediate = false): void {
     matchTag: pathFilterMatchTag,
     tagOnly: pathFilterTagOnly,
     keepOnly: pathFilterKeepOnly,
+    orderByQuery: pathFilterOrderByQuery,
   };
   if (immediate || query.trim().length === 0) {
     post(payload);
@@ -3760,6 +3804,19 @@ function togglePathFilterKeep(): void {
 }
 
 pathFilterKeepButtonEl?.addEventListener('click', togglePathFilterKeep);
+
+/**
+ * 「输入序」的点击：同样是正交开关 —— 只影响「仅保留」出来的子集如何排序，
+ * 不改匹配素材、也不改排除模式的行为（排除模式下它不产生任何效果）。
+ */
+function togglePathFilterOrder(): void {
+  pathFilterOrderByQuery = !pathFilterOrderByQuery;
+  syncPathFilterToggles();
+  updatePathFilterUi(activeSession(), true);
+  postPathFilter(pathFilterInputEl?.value ?? '', true);
+}
+
+pathFilterOrderButtonEl?.addEventListener('click', togglePathFilterOrder);
 
 /**
  * 到节点总数上限时：两个展开按钮置为禁用态并写明原因，另在工具栏下显示一行提示。
@@ -4716,6 +4773,9 @@ function handleHostMessage(message: HostMessage): void {
       // 「仅保留」与另外两个正交，单独还原，不参与下面的互斥收口
       if (typeof message.pathFilterKeepOnly === 'boolean') {
         pathFilterKeepOnly = message.pathFilterKeepOnly;
+      }
+      if (typeof message.pathFilterOrderByQuery === 'boolean') {
+        pathFilterOrderByQuery = message.pathFilterOrderByQuery;
       }
       // 互斥是界面上的约定：宿主理论上可能两份都为真（旧版本面板发过），这里按「仅标签」优先收口，
       // 免得出现两个开关同时点亮、含义又说不清的状态。

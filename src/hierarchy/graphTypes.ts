@@ -103,6 +103,21 @@ export interface GraphNode {
   line: number;
   /** 关系发生点：谁在第几行引用了/调用了谁。 */
   callSite?: CallSite;
+  /**
+   * 这一层关系里，**同一个调用者/被调用者**一共出现了几次（用户 2026-12-08 要求）。
+   *
+   * 典型场景：同一个函数体内调用了目标函数三次 —— 图里仍然只有一个方框，
+   * 但名称后面会显示 `×3`，悬停能列出那三处的行号（`callSiteLines`）。
+   * 缺省（1 或未定义）时不显示角标。
+   */
+  callSiteCount?: number;
+  /**
+   * 各次调用/引用发生的行号（1 基，最多保留 `CALL_SITE_LINES_CAP` 条）。
+   *
+   * 只放行号而不是整行原文：悬停里「12、34、56 行」已经够定位，
+   * 而原文在大图里会让 payload 体积成倍增长。
+   */
+  callSiteLines?: number[];
   direction: Direction;
   /** 相对根节点的层数，0 为根。 */
   depth: number;

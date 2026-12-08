@@ -20,6 +20,13 @@ export interface RelationQuery {
 export interface Answer {
   item: vscode.CallHierarchyItem;
   callSite?: { uri: vscode.Uri; line: number; text: string };
+  /**
+   * 同一个关系在这一层里的**全部**发生点（用户 2026-12-08 要求）。
+   *
+   * `callSite` 仍然保留为「第一处」，供既有调用方与快照格式使用；
+   * 完整列表用于算「×N」角标与悬停里的行号。
+   */
+  callSites?: Array<{ uri: vscode.Uri; line: number; text: string }>;
   detail?: string;
   kind?: GraphNode['kind'];
 }
@@ -36,5 +43,9 @@ export async function expandRelation(
 ): Promise<Answer[]> {
   void query;
   const calls = await fetchCallsDetailed(direction, item);
-  return calls.map((call) => ({ item: call.item, callSite: call.callSite }));
+  return calls.map((call) => ({
+    item: call.item,
+    callSite: call.callSite,
+    callSites: call.callSites,
+  }));
 }

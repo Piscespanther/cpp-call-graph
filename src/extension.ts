@@ -49,7 +49,7 @@ import {
   selectedProfile,
 } from './hierarchy/callHierarchy';
 import { CallSession, arrangeByProximity, baseKeyOf, expandTimeout } from './hierarchy/session';
-import { resolveByReferences } from './hierarchy/references';
+import { resolveByReferences, wordAt } from './hierarchy/references';
 import { Direction, DIRECTION_LABEL } from './hierarchy/graphTypes';
 import {
   NODE_HEIGHT as layoutNodeHeight,
@@ -67,6 +67,7 @@ import {
 import { GraphViewProvider } from './views/graphView';
 import {
   applyPathQueryFilter as pathApplyQueryFilter,
+  orderNodesByMatch as pathOrderNodesByMatch,
   splitPathQueries as pathSplitQueries,
 } from './hierarchy/pathQuery';
 import { renderGraphHtml } from './webview/webviewHtml';
@@ -324,6 +325,67 @@ export function activate(context: vscode.ExtensionContext): ExtensionTestApi {
     // busy 窗口必须覆盖「解析 + 引用兜底」两段 —— 提前结束的话，兜底阶段收到的取消
     // 会被当成「早已结束」而失效。
     const busy = graphPanel.beginResolve(`正在解析${label}…`);
+
+    /**
+     * 引用兜底：把光标处的符号当根，第一层 = 引用点所在的函数。
+     *
+     * 返回 true 表示已经建好标签页（调用方直接 return）。用户 2026-12-08 的第 1 条要求
+     * 走的就是这条路径：枚举 / 宏 / 字段 / 别名这些**没有调用层级**的符号，
+     * 只有引用查找能给出「谁用了它」。
+     */
+    const openReferenceSession = async (why: string): Promise<boolean> => {
+      if (direction !== 'callers') {
+        return false;
+      }
+      // 这一段最慢（每个引用点都要问一次语言服务），遮罩文案说明正在做什么
+      graphPanel.setResolveLabel('正在查找引用（宏 / 类型 / 变量等）…');
+      const byReference = await resolveByReferences(document, cursor, busy.isCancelled);
+      if (!byReference) {
+        return false;
+      }
+      const session = new CallSession(
+        `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+        'callers',
+        byReference.root,
+        byReference.source === 'textSearch' ? '文本搜索' : expected
+      );
+      session.seedRoot(byReference.answers);
+      if (!session.hasContent) {
+        return false;
+      }
+      await graphPanel.addSession(session);
+      const source =
+        byReference.source === 'textSearch'
+          ? '文本搜索（语言服务未给出引用，结果可能含同名标识符）'
+          : `${describeEngine(expected)} 的引用`;
+      logInfo(
+        `新建标签页：${session.title}（${label} · ${why}，来源 ${source}，` +
+          `${Object.keys(session.nodeRecord()).length - 1} 个引用者` +
+          `${byReference.dropped > 0 ? `，另有 ${byReference.dropped} 处超出上限未显示` : ''}）`
+      );
+      return true;
+    };
+
+    /**
+     * 光标处是不是「非可调用符号的使用处」。
+     *
+     * 判据：光标词的标识符 ≠ 调用层级认出来的符号名，**或**认出来的不是可调用类型。
+     * 典型症状：光标停在枚举成员 / 宏 / 字段上时 `prepareCallHierarchy` 返回的是**外层函数**，
+     * 拿它当根会画出一张与光标符号无关的图 —— 用户看到的就是「点了没用」。
+     */
+    const prefersReferences = (item: vscode.CallHierarchyItem): boolean => {
+      const found = wordAt(document, cursor);
+      if (!found) {
+        return false;
+      }
+      const callable =
+        item.kind === vscode.SymbolKind.Function ||
+        item.kind === vscode.SymbolKind.Method ||
+        item.kind === vscode.SymbolKind.Constructor ||
+        item.kind === vscode.SymbolKind.Operator;
+      return !callable || item.name.toLowerCase() !== found.word.toLowerCase();
+    };
+
     let resolved: Awaited<ReturnType<typeof resolveAt>>;
     // 取消标记必须在 busy 窗口**内**取：窗口一结束，它就不再代表「用户点了取消」
     let cancelled = false;
@@ -333,6 +395,20 @@ export function activate(context: vscode.ExtensionContext): ExtensionTestApi {
         () => resolveAt(document, cursor, selected, policy, expected)
       );
       cancelled = busy.isCancelled();
+
+      // 「使用处」优先走引用查找（用户 2026-12-08 第 1 条）：
+      // 光标停在枚举成员 / 宏 / 字段这类非可调用符号上时，调用层级常返回**外层函数** ——
+      // 拿它当根就与光标符号无关。先按引用查找试一次，拿不到再退回调用层级。
+      if (resolved && prefersReferences(resolved.item) && !cancelled) {
+        logInfo(
+          `光标处不是可调用符号（识别为「${resolved.item.name}」，光标词「${
+            wordAt(document, cursor)?.word ?? ''
+          }」），先走引用查找。`
+        );
+        if (await openReferenceSession('使用处的引用查找')) {
+          return;
+        }
+      }
 
       // 解析不出函数属于正常的“没找到”，不弹右下角 Toast，只在状态栏和日志里说明。
       if (!resolved) {
@@ -349,32 +425,8 @@ export function activate(context: vscode.ExtensionContext): ExtensionTestApi {
         // （语言服务只对可调用符号给调用层级），改走引用查找：根 = 该符号，
         // 第一层 = 引用点所在的函数；之后照常可以继续展开。
         // 只有「被调用关系图」这一侧有意义 —— 「调用关系图」问的是「它调用了谁」。
-        if (direction === 'callers') {
-          // 这一段最慢（每个引用点都要问一次语言服务），遮罩文案说明正在做什么
-          graphPanel.setResolveLabel('正在查找引用（宏 / 类型 / 变量等）…');
-          const byReference = await resolveByReferences(document, cursor, busy.isCancelled);
-          if (byReference) {
-            const session = new CallSession(
-              `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-              'callers',
-              byReference.root,
-              byReference.source === 'textSearch' ? '文本搜索' : expected
-            );
-            session.seedRoot(byReference.answers);
-            if (session.hasContent) {
-              await graphPanel.addSession(session);
-              const source =
-                byReference.source === 'textSearch'
-                  ? '文本搜索（语言服务未给出引用，结果可能含同名标识符）'
-                  : `${describeEngine(expected)} 的引用`;
-              logInfo(
-                `新建标签页：${session.title}（${label} · 引用查找，来源 ${source}，` +
-                  `${Object.keys(session.nodeRecord()).length - 1} 个引用者` +
-                  `${byReference.dropped > 0 ? `，另有 ${byReference.dropped} 处超出上限未显示` : ''}）`
-              );
-              return;
-            }
-          }
+        if (await openReferenceSession('引用查找')) {
+          return;
         }
         const position = `${cursor.line + 1}:${cursor.character + 1}`;
         const reason = hasCompileDatabase()
@@ -409,6 +461,12 @@ export function activate(context: vscode.ExtensionContext): ExtensionTestApi {
       // 旧快照里存的是展示名，describeEngine/badgeFor 都会原样兜底。
       engine
     );
+    // ⚠️ 先把标签页开出来（此刻只有根节点），**再**去取第一层关系。
+    // 原因（用户 2026-12-08：「点完感觉好像没反应很久之后再弹出来一堆」）：
+    // 旧顺序是「取完首层 → addSession」，于是点击后面板既不出现、也没有任何可见变化，
+    // 直到数据齐全才一次性弹出。现在点击后立刻能看到面板与根方框，随后再补发首层。
+    await graphPanel.addSession(session);
+    logInfo(`新建标签页：${session.title}（${label}，引擎 ${describeEngine(engine)}，先显示根节点）`);
     // 首次加载也走一次遮罩窗口：这一步才是「取第一层调用关系」，
     // 大工程上它可能比解析本身还慢；先前只有解析阶段有反馈，用户会觉得「点了没反应」。
     const loadBusy = graphPanel.beginResolve(`正在加载${label}…`);
@@ -419,25 +477,30 @@ export function activate(context: vscode.ExtensionContext): ExtensionTestApi {
       loadCancelled = loadBusy.isCancelled();
     } catch (error) {
       logError('首次加载关系失败', error);
+      // 标签页已经开出来了：留着（只有根），用户能继续手动点展开或关掉，
+      // 比「点完什么都没留下」更容易判断发生了什么。
       return;
     } finally {
       graphPanel.endResolve(loadBusy.token);
     }
     if (loadCancelled) {
-      logInfo(`已取消加载${label}（未新建标签页）。`);
+      // 用户点了取消：把刚开出来的标签页收回去，恢复「取消等于什么也没发生」的语义。
+      graphPanel.closeSession(session.id);
+      logInfo(`已取消加载${label}（已撤回标签页）。`);
       return;
     }
 
-    // 该方向确实没有关系时不建标签页（也就不会多出一堆空标签）。
+    // 把首层结果补发一次（标签页已经存在，不再 addSession）
+    graphPanel.refreshSession(session);
+
     if (!session.hasContent) {
-      const empty = explainEmpty(direction, item.name);
-      logInfo(`未新建标签页：${empty}`);
+      // 用户 2026-12-08 要求：没有关系时**也要**开标签页，只显示它自己 ——
+      // 这样「有没有结果」在界面上是可见的，而不是只留一行日志。
+      logInfo(`新建标签页：${session.title}（${label}）：${explainEmpty(direction, item.name)}`);
       return;
     }
-
-    await graphPanel.addSession(session);
     logInfo(
-      `新建标签页：${session.title}（${label}，引擎 ${describeEngine(engine)}）`
+      `首层关系已加载：${session.title}（${label}，引擎 ${describeEngine(engine)}）`
     );
   };
 
@@ -724,6 +787,8 @@ export const __layout = {
   applyPathQueryFilter: pathApplyQueryFilter,
   /** 临时过滤查询的拆分（引号感知）——把拆分单独暴露出来，断言不必依赖「有没有命中」。 */
   splitPathQueries: pathSplitQueries,
+  /** 「仅保留 + 按输入排序」的兄弟重排（纯函数）：断言「输入 a,b,c → 从上到下 a,b,c」用它。 */
+  orderNodesByMatch: pathOrderNodesByMatch,
 };
 
 /**
