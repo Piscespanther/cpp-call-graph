@@ -1047,6 +1047,31 @@ async function main() {
     '无结果的根节点应当标记为「已加载」（不再显示可展开的 +）'
   );
 
+  // 7b) 首层关系**没取到**（超时）≠「没有关系」：必须撤回标签页
+  //     （用户 2026-12-09：「只显示本框、点加号没反应」—— 空壳标签页会让人以为真的没有调用者）
+  {
+    const beforeCount = [...captured.posted]
+      .reverse()
+      .find((message) => message.type === 'update').sessions.length;
+    hangExpand = true;
+    captured.outputLines.length = 0;
+    currentRootName = 'leafAdd';
+    await registered.get('cppCallGraph.showCallers')();
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    hangExpand = false;
+    const afterCount = [...captured.posted]
+      .reverse()
+      .find((message) => message.type === 'update').sessions.length;
+    assert(
+      afterCount === beforeCount,
+      `首层关系超时不应留下标签页：${beforeCount} → ${afterCount}`
+    );
+    assert(
+      captured.outputLines.some((line) => /已撤回标签页/.test(line)),
+      `首层超时应当说明「已撤回标签页」，实际 ${JSON.stringify(captured.outputLines.slice(-3))}`
+    );
+  }
+
   // 8) 关闭一个标签：其它还在
   const ids = latest.sessions.map((s) => s.id);
   fake.send({ type: 'closeTab', id: ids[0] });
@@ -2665,21 +2690,25 @@ async function main() {
       '应当在外发日志里说明「先走引用查找」的原因'
     );
     const kids = Object.values(payload.nodes).filter((node) => node.depth === 1);
+    // 两个文件各自的符号树给出同名的 compute，但 uri 不同 → 必须是**两个**节点；
+    // 三处引用按发生点分散到这两个节点上（合计仍是 3 处，供「×N」与悬停使用）。
+    const sites = kids.reduce((sum, node) => sum + (node.callSiteCount ?? 1), 0);
     assert(
-      kids.length === 1 && kids[0].callSiteCount === 3,
-      `三处引用应合并为一个节点并记「×3」，实际 ${JSON.stringify(
+      kids.length === 2 && sites === 3,
+      `三处引用应落在两个节点上（合计 3 处），实际 ${JSON.stringify(
         kids.map((node) => [node.name, node.callSiteCount])
       )}`
     );
+    // 关键提速断言（用户 2026-12-09 真机：153 个引用点 8.2 秒）：
+    // 有了符号树就不该再为每个引用点问 prepareCallHierarchy —— 只剩命令入口那 1 次。
     assert(
-      captured.prepareCalls === 3,
-      `应当是「命令入口解析 1 次 + 两个文件各 1 次分组查询 = 3 次」` +
-        `（未分组时要 1 + 3 = 4 次），实际 ${captured.prepareCalls} 次`
+      captured.prepareCalls === 1,
+      `有符号树时不应逐点调用 prepareCallHierarchy（不应超过入口那 1 次），实际 ${captured.prepareCalls} 次`
     );
     documentSymbols = [];
     console.log(
-      `OK: 使用处的枚举成员 Red → 引用查找建页（3 处引用合并为 1 个节点，记 ×${kids[0].callSiteCount}；` +
-        `分组后 prepareCallHierarchy 只调用 ${captured.prepareCalls} 次）`
+      `OK: 使用处的枚举成员 Red → 引用查找建页（3 处引用落在 ${kids.length} 个节点上；` +
+        `有了符号树后 prepareCallHierarchy 只调用 ${captured.prepareCalls} 次，不再逐点往返）`
     );
   }
 

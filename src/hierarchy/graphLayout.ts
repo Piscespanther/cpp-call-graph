@@ -188,6 +188,56 @@ export const DEFAULT_PATH_OPTIONS: PathDisplayOptions = {
 const globRegexCache = new Map<string, RegExp>();
 
 /**
+ * 锚点模式的**解析结果**缓存（用户 2026-12-09「超大项目要快」）。
+ *
+ * 万级索引每次重排都要为**每个节点**算名称行标签与路径那行，而锚点条目是**同一批字符串**；
+ * 不缓存的话每个节点都要重新拆括号、拼通配、编译正则 —— 实测 5 万节点时这一项占一半耗时。
+ * 这些解析都是纯函数（只依赖字符串），缓存不会过时；用条目数上限防止异常输入把表撑大。
+ */
+const segmentSpecCache = new Map<string, SegmentSpec>();
+const patternPlanCache = new Map<string, unknown>();
+const tagPatternsCache = new Map<string, string[]>();
+const CACHE_LIMIT = 1000;
+
+/**
+ * 文本结果缓存：`PathDisplayOptions` → (文件 → 文本)。
+ *
+ * 为什么要按**选项对象**做键（WeakMap）：宿主每次重排都新建一份选项对象，
+ * 同一次重排里 `tagText()` 与 payload 组装会对同一个文件各算一次；
+ * 用对象身份做键既不会串味（设置一改就是新对象），也不需要算签名。
+ */
+const pathTextMemo = new WeakMap<object, Map<string, string>>();
+const tagPartsMemo = new WeakMap<object, Map<string, { value: { prefix?: string; suffix?: string } | undefined }>>();
+
+function memoized(hits: WeakMap<object, Map<string, string>>, options: object, key: string, compute: () => string): string {
+  let cache = hits.get(options);
+  if (!cache) {
+    cache = new Map<string, string>();
+    hits.set(options, cache);
+  }
+  const cached = cache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const value = compute();
+  cache.set(key, value);
+  return value;
+}
+
+function cachedParse<T>(cache: Map<string, T>, key: string, compute: () => T): T {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const value = compute();
+  if (cache.size >= CACHE_LIMIT) {
+    cache.clear();
+  }
+  cache.set(key, value);
+  return value;
+}
+
+/**
  * 把通配形式的段匹配器编成正则：`*` = 任意长、`?` = 单字符，其余一律当字面量。
  *
  * 大小写不敏感（与既有锚点口径一致）。带缓存：同一批模式在 800 个节点上会被调用很多次。
@@ -236,6 +286,10 @@ type SegmentSpec =
 
 /** 解析一个段；正则写错时返回 `invalid`（调用方据此提示，而不是静默失效）。 */
 function parseSegmentSpec(raw: string): SegmentSpec {
+  return cachedParse(segmentSpecCache, raw, () => parseSegmentSpecUncached(raw));
+}
+
+function parseSegmentSpecUncached(raw: string): SegmentSpec {
   const trimmed = raw.trim();
   if (trimmed === '**') {
     return { kind: 'anyDepth' };
@@ -318,6 +372,20 @@ interface PatternPlan {
  * 同理 `@deepest` 也不解析：目录名真的叫 `x@deepest` 时把它整体加引号即可。
  */
 function parsePattern(raw: string): PatternPlan | undefined {
+  const key = String(raw ?? '');
+  const hit = patternPlanCache.get(key);
+  if (hit !== undefined) {
+    return hit as PatternPlan | undefined;
+  }
+  const value = parsePatternUncached(key);
+  if (patternPlanCache.size >= CACHE_LIMIT) {
+    patternPlanCache.clear();
+  }
+  patternPlanCache.set(key, value as unknown);
+  return value;
+}
+
+function parsePatternUncached(raw: string): PatternPlan | undefined {
   let text = String(raw ?? '').trim();
   if (text.length === 0) {
     return undefined;
@@ -788,6 +856,18 @@ export function displayPathText(
   options: PathDisplayOptions = DEFAULT_PATH_OPTIONS,
   max = LOC_MAX_CHARS
 ): string {
+  // 只有「默认预算」这一档走缓存：其它 max 是调用方临时试探用的，缓存几乎没有复用价值。
+  if (max === LOC_MAX_CHARS) {
+    return memoized(pathTextMemo, options, file, () => computeDisplayPathText(file, options, max));
+  }
+  return computeDisplayPathText(file, options, max);
+}
+
+function computeDisplayPathText(
+  file: string,
+  options: PathDisplayOptions = DEFAULT_PATH_OPTIONS,
+  max = LOC_MAX_CHARS
+): string {
   const segments = file.split(/[\\/]/).filter((part) => part.length > 0);
   if (segments.length <= 1) {
     return file;
@@ -891,6 +971,21 @@ export function quoteEachSegment(text: string): string {
  * ⚠️ 括号扫描与逗号拆分都是**引号感知**的（`("se(1)")`、`"a,b"` 里的括号/逗号不算语法）。
  */
 export function parseTagPatterns(raw: string | undefined): string[] {
+  const cacheKey = raw ?? '';
+  const cached = tagPatternsCache.get(cacheKey);
+  if (cached !== undefined) {
+    // 返回副本：调用方会 flatMap/筛选，缓存内部那一份不能被改动
+    return [...cached];
+  }
+  const result = parseTagPatternsUncached(cacheKey);
+  if (tagPatternsCache.size >= CACHE_LIMIT) {
+    tagPatternsCache.clear();
+  }
+  tagPatternsCache.set(cacheKey, result);
+  return [...result];
+}
+
+function parseTagPatternsUncached(raw: string | undefined): string[] {
   const text = (raw ?? '').trim();
   if (text.length === 0) {
     return [];
@@ -1061,6 +1156,25 @@ export type NameFolderTagPick = 'first' | 'deepest';
  * 格式只有一处定义，两侧就不可能各写一份而慢慢分叉；估宽与实际渲染用的也是同一个字符串。
  */
 export function nameTagPartsFor(
+  file: string,
+  options: PathDisplayOptions = DEFAULT_PATH_OPTIONS
+): { prefix?: string; suffix?: string } | undefined {
+  // 带缓存的包装：同一次重排里 tagText() 与 payload 组装会各算一次同一个文件。
+  let cache = tagPartsMemo.get(options);
+  if (!cache) {
+    cache = new Map();
+    tagPartsMemo.set(options, cache);
+  }
+  const hit = cache.get(file);
+  if (hit !== undefined) {
+    return hit.value;
+  }
+  const value = computeNameTagParts(file, options);
+  cache.set(file, { value });
+  return value;
+}
+
+function computeNameTagParts(
   file: string,
   options: PathDisplayOptions = DEFAULT_PATH_OPTIONS
 ): { prefix?: string; suffix?: string } | undefined {
@@ -1323,33 +1437,51 @@ export function createLayout(
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
 
+  // 「正在这一条递归链上」的节点集合：用于斩断环。
+  //
+  // ⚠️ 为什么必须有：`place` 按 `children` 递归落位，若数据里出现**环**
+  // （自环 `self.children` 含自己，或 A→B→A 这类非树结构），递归永远不终止 ——
+  // 实测 5 个节点的环图直接 `RangeError: Maximum call stack size exceeded`，
+  // 扩展宿主整个崩掉（用户 2026-12-09：「只显示本框、点加号没反应」可能就是这一路）。
+  // 正常会话里环由 `isCycle` 节点表达、children 不会回指，因此这个集合平时一直是空的。
+  // 只拦「当前链上重复」而**不**拦「已落位」：同一个节点挂在两个父节点下时，
+  // 仍按原来的行为由后访问的父节点重新落位，布局语义不变。
+  const visiting = new Set<string>();
   const place = (id: string, top: number): void => {
+    if (visiting.has(id)) {
+      return;
+    }
     const node = nodes[id];
     if (!node || boxes[id] === undefined) {
       return;
     }
-    const subtreeHeight = heights.get(id) ?? nodeHeight;
-    const y = top + (subtreeHeight - nodeHeight) / 2;
-    // 先按「零偏移」落位，等各列的预估宽度都收齐后再统一平移（见下面 shift 列）。
-    // 优先用 webview 回传的实测宽度；没有才退回估宽。
-    const measured = measuredWidths?.get(id);
-    // 实测宽度**不设上限**：webview 按完整文字量出来的宽就是要用的宽（0.22 起不截断）。
-    const width =
-      typeof measured === 'number' && Number.isFinite(measured) && measured > 0
-        ? Math.max(MIN_BOX_WIDTH, Math.round(measured))
-        : estimateBoxWidth(node, showLocation, pathOptions);
-    boxes[id] = { x: 0, y, width, height: nodeHeight };
-    minY = Math.min(minY, y);
-    maxY = Math.max(maxY, y + nodeHeight);
-    // breadth：该节点在第几列，供后续按列平移
-    const column = columnOf.get(id) ?? 0;
-    columnWidths.set(column, Math.max(columnWidths.get(column) ?? 0, boxes[id].width));
+    visiting.add(id);
+    try {
+      const subtreeHeight = heights.get(id) ?? nodeHeight;
+      const y = top + (subtreeHeight - nodeHeight) / 2;
+      // 先按「零偏移」落位，等各列的预估宽度都收齐后再统一平移（见下面 shift 列）。
+      // 优先用 webview 回传的实测宽度；没有才退回估宽。
+      const measured = measuredWidths?.get(id);
+      // 实测宽度**不设上限**：webview 按完整文字量出来的宽就是要用的宽（0.22 起不截断）。
+      const width =
+        typeof measured === 'number' && Number.isFinite(measured) && measured > 0
+          ? Math.max(MIN_BOX_WIDTH, Math.round(measured))
+          : estimateBoxWidth(node, showLocation, pathOptions);
+      boxes[id] = { x: 0, y, width, height: nodeHeight };
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y + nodeHeight);
+      // breadth：该节点在第几列，供后续按列平移
+      const column = columnOf.get(id) ?? 0;
+      columnWidths.set(column, Math.max(columnWidths.get(column) ?? 0, boxes[id].width));
 
-    const kids = kidsOf(node).filter((child) => boxes[child] !== undefined);
-    let cursor = top;
-    for (const child of kids) {
-      place(child, cursor);
-      cursor += (heights.get(child) ?? nodeHeight) + ROW_GAP;
+      const kids = kidsOf(node).filter((child) => boxes[child] !== undefined);
+      let cursor = top;
+      for (const child of kids) {
+        place(child, cursor);
+        cursor += (heights.get(child) ?? nodeHeight) + ROW_GAP;
+      }
+    } finally {
+      visiting.delete(id);
     }
   };
   place(rootId, 0);

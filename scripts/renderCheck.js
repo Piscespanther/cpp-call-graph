@@ -2413,7 +2413,74 @@ for (const tab of tabsEl.children) {
   );
   log(`诊断: 量宽缓存生效 —— 内容不变时重绘不再触发探测（此前累计 ${measuredBefore} 次）`);
 
-  // 边必须接在两个方框**各自的**边缘上（宽度不同，不能都用 from 的宽度）。
+  // 边的端点必须**逐帧**贴在自己那个方框的边缘与垂直中心上（用户 2026-12-09「首次显示时箭头错位」）。
+//
+// 为什么值得单独立一条不变式：连线与方框是两次独立的坐标计算 —— 方框用
+// `position.y + stickyShiftOf()`，连线用 `anchorCenterY()` 再取 `boxOf().x/width`；
+// 任何一侧漏掉「量宽回写」「粘性位移」「动画中间值」，画面上就是箭头与方框脱节。
+// 这里只认 DOM 里**实际画出来**的几何（translate + rect + path），不读内部状态，
+// 因此能抓住「状态对、画出来错」这一类。
+function assertEdgeAnchorsConsistent(label) {
+  const boxes = [];
+  for (const group of nodesGroup.children) {
+    const id = group.getAttribute('data-node');
+    const transform = String(group.getAttribute('transform') ?? '');
+    const match = /translate\(([-\d.]+) (?:[-\d.]+ )?([-\d.]+)\)/.exec(transform);
+    const rect = group.children.find(
+      (child) => child.tagName === 'rect' && String(child.getAttribute('class') ?? '').includes('box')
+    );
+    if (!id || !match || !rect) {
+      continue;
+    }
+    const x = Number(match[1]);
+    const y = Number(match[2]);
+    const width = Number(rect.getAttribute('width'));
+    const height = Number(rect.getAttribute('height'));
+    boxes.push({ id, left: x, right: x + width, centerY: y + height / 2 });
+  }
+  if (boxes.length === 0) {
+    return;
+  }
+  const tolerance = 0.75;
+  const attached = (point) =>
+    boxes.some(
+      (box) =>
+        (Math.abs(point.x - box.left) <= tolerance || Math.abs(point.x - box.right) <= tolerance) &&
+        Math.abs(point.y - box.centerY) <= tolerance
+    );
+  let checked = 0;
+  for (const path of edgesEl.children) {
+    if (!String(path.className).includes('edge')) {
+      continue;
+    }
+    const d = String(path.getAttribute('d') ?? '');
+    const points = [...d.matchAll(/[ML] ([-\d.]+) ([-\d.]+)/g)].map((m) => ({
+      x: Number(m[1]),
+      y: Number(m[2]),
+    }));
+    if (points.length === 0) {
+      continue;
+    }
+    checked += 1;
+    const first = points[0];
+    const last = points[points.length - 1];
+    if (!attached(first) || !attached(last)) {
+      const sample = boxes
+        .slice(0, 6)
+        .map((box) => `${box.id}@y${box.centerY.toFixed(1)}(x${box.left.toFixed(0)}..${box.right.toFixed(0)})`)
+        .join(' ');
+      assert(
+        false,
+        `${label}：连线端点没有贴在自己方框的边缘上（方框 ${boxes.length} 个，弧线 ${d}）` +
+          `—— 首点 (${first.x}, ${first.y}) 末点 (${last.x}, ${last.y})；样例 ${sample}`
+      );
+    }
+  }
+  assert(checked > 0, `${label}：应当至少画出一条连线（否则不变式没被真正检查）`);
+  log(`OK: ${label} —— ${checked} 条连线两端都贴在方框边缘与垂直中心上`);
+}
+
+// 边必须接在两个方框**各自的**边缘上（宽度不同，不能都用 from 的宽度）。
   // 这条曾是真 bug：宽度自适应后，两个锚点都取 from 的宽度，目标方框就接不上。
   const edge = edgesEl.children.find((child) => String(child.className).includes('edge'));
   assert(edge !== undefined, '没有画出连线');
@@ -2433,6 +2500,8 @@ for (const tab of tabsEl.children) {
   log(
     `诊断: 连线两端锚点正确（${shortX + short.width} → ${longX}）：${d.slice(0, 70)}`
   );
+  // 同一帧的全量不变式：**所有**连线的两端都贴在自己方框的边缘上（不止这一条）
+  assertEdgeAnchorsConsistent('宽度不一致时');
 }
 
 // ------------------------------------------------ 工具栏在标签栏之上 + 标签防重叠
@@ -4333,6 +4402,8 @@ setTimeout(() => {
       );
       flushFrames();
       const topAtStart = rootTop();
+      // 动画中途也要保证箭头贴在方框上（用户 2026-12-09：「首次显示时箭头错位」）
+      assertEdgeAnchorsConsistent('粘性动画起点');
       // 把时钟推到动画结束（180ms + 余量），再走一帧
       const paintStart = realNow();
       fakeNow += 260;
@@ -4371,6 +4442,8 @@ setTimeout(() => {
         Math.abs(rootTop() - topAtEnd) <= 0.001,
         `动画结束后位置应当稳定（${topAtEnd.toFixed(1)} → ${rootTop().toFixed(1)}）`
       );
+      // 动画收尾后同样要满足全量不变式（这一帧覆盖「滚动帧重画」这条路径）
+      assertEdgeAnchorsConsistent('粘性动画收尾');
       log(
         `诊断: 位移插值 —— 起点 ${topBefore.toFixed(1)}，send 后 ${topRightAfterSend.toFixed(1)}、` +
           `flush 后 ${topAtStart.toFixed(1)}、推进时钟后 ${topAtEnd.toFixed(1)}（直接落位参考 ${refTop.toFixed(1)}）；` +
@@ -7073,6 +7146,102 @@ setTimeout(() => {
     repeatCost < 200,
     `内容未变的重发帧不该慢到 ${repeatCost.toFixed(1)}ms（说明量宽缓存没命中）`
   );
+}
+
+// ------------------------------------------------ 极端数量：1000 个方框的一层（0.24.1）
+//
+// 「极端调用数量」在面板侧的表现：一次要建 1000 个方框、量 1000 次宽、画 1000 条线。
+// 这里钉三件事：① 一个都不许少画；② 同内容重发帧不得再量宽；③ 连线端点必须仍然贴边
+// （大图里最容易出现「箭头错位」，而人眼在小图上不容易发现）。
+{
+  const COUNT = 1000;
+  const childIds = Array.from({ length: COUNT }, (_item, i) => `big${i}`);
+  const nodes = {};
+  for (let i = 0; i < COUNT; i += 1) {
+    const id = childIds[i];
+    nodes[id] = {
+      id,
+      name: `worker_${i}`,
+      file: `src/module_${i % 13}/file_${i}.cpp`,
+      line: 10 + i,
+      direction: 'callers',
+      depth: 1,
+      isCycle: false,
+      children: [],
+      parent: 'root',
+      loaded: true,
+      canExpand: false,
+      kind: 'function',
+    };
+  }
+  nodes.root = {
+    id: 'root',
+    name: 'big_dispatcher',
+    file: 'src/big.cpp',
+    line: 1,
+    direction: 'callers',
+    depth: 0,
+    isCycle: false,
+    children: childIds,
+    parent: undefined,
+    loaded: true,
+    canExpand: false,
+    kind: 'function',
+  };
+  const payload = {
+    type: 'sessionUpdate',
+    session: {
+      id: 'big-layer',
+      title: '大层计时',
+      description: '',
+      direction: 'callers',
+      engineLabel: 'clangd',
+      rootId: 'root',
+      nodes,
+      edges: childIds.map((id, index) => ({ id: `e${index}`, from: id, to: 'root', depth: 1 })),
+      // 默认上限 800 会把这一层截断到「根 + 800」：这本身就是极端情形的一种，
+      // 且能顺带验证「没有坐标的节点不得出现在 DOM 里」（幽灵框）。
+      boxes: createLayout(nodes, 'root').boxes,
+      collapsedCount: 0,
+    },
+  };
+
+  const realNow = Date.now;
+  const readBefore = measureProbeReads;
+  const started = realNow();
+  sendToWebview(payload);
+  flushFrames();
+  const cost = realNow() - started;
+  const readsFirst = measureProbeReads - readBefore;
+  const rendered = nodesGroup.children.filter((child) => child.getAttribute('data-node') !== undefined);
+  const boxCount = Object.keys(payload.session.boxes).length;
+  const expectedEdges = payload.session.edges.filter(
+    (edge) => payload.session.boxes[edge.from] !== undefined && payload.session.boxes[edge.to] !== undefined
+  ).length;
+  // 不变式：DOM 里的方框数必须**恰好等于**有坐标的节点数 —— 少一个 = 画面缺框（「只显示本框」），
+  // 多一个 = 幽灵框（没有坐标却被画出来）。
+  assert(
+    rendered.length === boxCount,
+    `方框数必须等于有坐标的节点数：期望 ${boxCount} 个，实际 ${rendered.length} 个`
+  );
+  assert(
+    edgesEl.children.filter((child) => String(child.className).includes('edge')).length ===
+      expectedEdges,
+    `连线数必须等于「两端都有坐标」的边数：期望 ${expectedEdges} 条，实际 ${edgesEl.children.length} 条`
+  );
+  const readBeforeRepeat = measureProbeReads;
+  sendToWebview(payload);
+  flushFrames();
+  assert(
+    measureProbeReads - readBeforeRepeat === 0,
+    `1000 个方框的同内容重发不得再量宽（又探测了 ${measureProbeReads - readBeforeRepeat} 次）`
+  );
+  assertEdgeAnchorsConsistent('1000 个方框的一层');
+  log(
+    `诊断: 极端数量（${boxCount} 个方框 / ${expectedEdges} 条连线，默认上限 800）—— 首帧 ${cost.toFixed(1)}ms / 量宽 ${readsFirst} 次；` +
+      '同内容重发 0 次量宽；连线端点全部贴边'
+  );
+  assert(cost < 2500, `${boxCount} 个方框的首帧不该慢到 ${cost.toFixed(1)}ms（数量级异常）`);
 }
 
 

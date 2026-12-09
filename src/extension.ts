@@ -18,6 +18,7 @@
  */
 import * as vscode from 'vscode';
 import {
+  applyFolderFilter as folderApplyFilter,
   addFolderEntry,
   isFolderFiltered,
   removeFolderEntry,
@@ -47,6 +48,7 @@ import {
   probePosition,
   resolveAt,
   selectedProfile,
+  describeRelationError,
 } from './hierarchy/callHierarchy';
 import { CallSession, arrangeByProximity, baseKeyOf, expandTimeout } from './hierarchy/session';
 import { resolveByReferences, wordAt } from './hierarchy/references';
@@ -58,6 +60,7 @@ import {
   MARGIN_TOP as layoutMarginTop,
   createLayout as layoutCreateLayout,
   displayPathText as layoutDisplayPathText,
+  nameTagPartsFor as layoutNameTagPartsFor,
   DEFAULT_PATH_OPTIONS as layoutDefaultPathOptions,
   pathOnlyAnchorPatterns as layoutPathOnlyAnchorPatterns,
   parseTagPatterns as layoutParseTagPatterns,
@@ -477,8 +480,14 @@ export function activate(context: vscode.ExtensionContext): ExtensionTestApi {
       loadCancelled = loadBusy.isCancelled();
     } catch (error) {
       logError('首次加载关系失败', error);
-      // 标签页已经开出来了：留着（只有根），用户能继续手动点展开或关掉，
-      // 比「点完什么都没留下」更容易判断发生了什么。
+      // ⚠️ 取不到 ≠ 没有关系（用户 2026-12-09：「只显示本框、点加号没反应」）。
+      // 取不到时把刚开的标签页收回去：留着会让用户以为「这函数真的没有调用者」，
+      // 而那个 + 点多少次都只会再失败一次。
+      graphPanel.closeSession(session.id);
+      logWarn(
+        `已撤回标签页：${label}的首层关系没有取到（${describeRelationError(error)}）。` +
+          '可稍后重试；若反复出现，请检查语言服务是否就绪。'
+      );
       return;
     } finally {
       graphPanel.endResolve(loadBusy.token);
@@ -492,6 +501,19 @@ export function activate(context: vscode.ExtensionContext): ExtensionTestApi {
 
     // 把首层结果补发一次（标签页已经存在，不再 addSession）
     graphPanel.refreshSession(session);
+
+    // 「没有关系」与「没取到」必须分开（用户 2026-12-09）：
+    //   loaded=true 且没有子节点 → 确实没有关系，按要求保留标签页、只显示它自己；
+    //   loaded=false（等待超时 / 正在展开中）→ 属于失败，撤回标签页并说明原因，
+    //   否则用户看到的是一个永远填不满、点 + 也没反应的方框。
+    const rootLoaded = session.node(session.rootId)?.loaded === true;
+    if (!rootLoaded) {
+      graphPanel.closeSession(session.id);
+      logWarn(
+        `已撤回标签页：${label}的首层关系未取到（等待超时或正在展开中），可再试一次。`
+      );
+      return;
+    }
 
     if (!session.hasContent) {
       // 用户 2026-12-08 要求：没有关系时**也要**开标签页，只显示它自己 ——
@@ -789,6 +811,15 @@ export const __layout = {
   splitPathQueries: pathSplitQueries,
   /** 「仅保留 + 按输入排序」的兄弟重排（纯函数）：断言「输入 a,b,c → 从上到下 a,b,c」用它。 */
   orderNodesByMatch: pathOrderNodesByMatch,
+  /**
+   * 名称行标签的两段文字（`[core] → ` / ` (core)`）。
+   *
+   * 压测里要按**真实**算法为每个节点算一遍：万条以上的索引如果每次重排都为
+   * 每个节点重复解析锚点模式，那一层的开销会随节点数线性增长 —— 正是「超大项目变慢」的嫌疑点。
+   */
+  nameTagPartsFor: layoutNameTagPartsFor,
+  /** 目录过滤（排除 `excludeFolders` 命中的子树）；与临时过滤同样每次重排都要跑一遍。 */
+  applyFolderFilter: folderApplyFilter,
 };
 
 /**

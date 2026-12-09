@@ -313,34 +313,45 @@ async function answersFromHits(
   const byKey = new Map<string, Answer>();
   const textCache: Map<string, Promise<string[] | undefined>> = new Map();
 
-  /** 处理一个引用点，产出（可能为空）的答案。纯函数式，便于并发调用。 */
-  const resolveHit = async (hit: ReferenceHit): Promise<Answer | undefined> => {
+  /**
+   * 处理一个引用点，产出（可能为空）的答案。纯函数式，便于并发调用。
+   *
+   * ⚠️ 顺序很关键（用户 2026-12-09 的真机日志：153 个引用点耗时 8.2 秒）：
+   * **先看文档符号树**，能拿到「包含该引用点的函数」就直接用它构造 item，
+   * 不再为每个引用点问一次 `prepareCallHierarchy`。
+   * 符号树是每个文件一次（本函数已缓存），而 `prepareCallHierarchy` 是真机上的大头
+   * （宏使用处 clangd 每次约 50 ms 以上）；153 个点逐点问就是 8 秒的来源。
+   * 只有符号树里也找不到（引用落在宏体 / 全局初始化 / `#if` 条件里）才退回 prepare，
+   * 且总次数有预算（见 `prepareBudget`），避免异常工程把等待拉成分钟级。
+   */
+  const resolveHit = async (
+    hit: ReferenceHit,
+    allowPrepare: boolean
+  ): Promise<Answer | undefined> => {
     const position = new vscode.Position(hit.line, hit.character);
     let item: vscode.CallHierarchyItem | undefined;
-    try {
-      const prepared = await vscode.commands.executeCommand<vscode.CallHierarchyItem[]>(
-        'vscode.prepareCallHierarchy',
+    const symbol = innermostSymbol(await symbolsOf(hit.uri, symbolCache), position);
+    if (symbol) {
+      item = new vscode.CallHierarchyItem(
+        symbol.kind,
+        symbol.name,
+        '',
         hit.uri,
-        position
+        symbol.range ?? symbol.selectionRange,
+        symbol.selectionRange ?? symbol.range
       );
-      // 与主路径同一套挑选规则：同一个位置可能返回多个 item（各自的 selectionRange 不同），
-      // 取第一个可能拿到离光标更远的那个符号 —— 这里必须复用 pickByChoice。
-      item = pickByChoice(prepared ?? [], position);
-    } catch {
-      item = undefined;
-    }
-    if (!item) {
-      // 退到符号树：引用可能出现在函数之外（全局初始化、#if 条件等）
-      const symbol = innermostSymbol(await symbolsOf(hit.uri, symbolCache), position);
-      if (symbol) {
-        item = new vscode.CallHierarchyItem(
-          symbol.kind,
-          symbol.name,
-          '',
+    } else if (allowPrepare) {
+      try {
+        const prepared = await vscode.commands.executeCommand<vscode.CallHierarchyItem[]>(
+          'vscode.prepareCallHierarchy',
           hit.uri,
-          symbol.range ?? symbol.selectionRange,
-          symbol.selectionRange ?? symbol.range
+          position
         );
+        // 与主路径同一套挑选规则：同一个位置可能返回多个 item（各自的 selectionRange 不同），
+        // 取第一个可能拿到离光标更远的那个符号 —— 这里必须复用 pickByChoice。
+        item = pickByChoice(prepared ?? [], position);
+      } catch {
+        item = undefined;
       }
     }
     const text = await lineTextOf(hit, textCache);
@@ -361,16 +372,26 @@ async function answersFromHits(
     return { item, callSite: { uri: hit.uri, line: hit.line, text } };
   };
 
+  /** 退回 `prepareCallHierarchy` 的总预算：超出后剩下的引用点直接用行文本占位。 */
+  const prepareBudget = { left: 40 };
+
   // 先按「包含该引用点的最内层符号」分组（每个文件只问一次符号树，已缓存）。
-  // 同一个函数体里的 N 处引用只需要 **1 次** `prepareCallHierarchy`：这就是「提速」的关键 ——
-  // 200 个引用点如果分散在 40 个函数里，往返次数从 200 降到 40（用户 2026-12-08 第 4 条）。
-  // 取不到符号（符号树为空、或引用在函数之外）的引用点各自成组，退回逐点询问。
+  // 同一个函数体里的 N 处引用只需要 **1 个节点**：这就是「提速」的关键（用户 2026-12-08 第 4 条）。
+  // ⚠️ 符号树必须**按文件并发**取（用户 2026-12-09 真机：153 个引用点 8.2 秒）：
+  // 旧写法逐个引用点 `await symbolsOf(...)`，一个文件的符号树要几百毫秒，
+  // 153 个点顺序等待就把总时间拉到了秒级。现在每个文件只问一次、文件之间并发。
   const groups = new Map<string, { hit: ReferenceHit; hits: ReferenceHit[] }>();
+  const byFile = new Map<string, { uri: vscode.Uri; hits: ReferenceHit[] }>();
   for (const hit of hits) {
-    const symbol = innermostSymbol(
-      await symbolsOf(hit.uri, symbolCache),
-      new vscode.Position(hit.line, hit.character)
-    );
+    const key = hit.uri.toString();
+    const bucket = byFile.get(key);
+    if (bucket) {
+      bucket.hits.push(hit);
+    } else {
+      byFile.set(key, { uri: hit.uri, hits: [hit] });
+    }
+  }
+  const addToGroup = (hit: ReferenceHit, symbol: vscode.DocumentSymbol | undefined): void => {
     const key = symbol
       ? `${hit.uri.toString()}#${symbol.selectionRange.start.line}:${symbol.selectionRange.start.character}`
       : `#${hit.uri.toString()}#${hit.line}:${hit.character}`;
@@ -380,6 +401,24 @@ async function answersFromHits(
     } else {
       groups.set(key, { hit, hits: [hit] });
     }
+  };
+  const fileBuckets = [...byFile.values()];
+  for (let start = 0; start < fileBuckets.length; start += REFERENCE_CONCURRENCY) {
+    if (isCancelled()) {
+      break;
+    }
+    const batch = fileBuckets.slice(start, start + REFERENCE_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (bucket) => {
+        const symbols = await symbolsOf(bucket.uri, symbolCache);
+        for (const hit of bucket.hits) {
+          addToGroup(
+            hit,
+            innermostSymbol(symbols, new vscode.Position(hit.line, hit.character))
+          );
+        }
+      })
+    );
   }
   const representatives = [...groups.values()];
 
@@ -393,7 +432,11 @@ async function answersFromHits(
     const batch = representatives.slice(start, start + REFERENCE_CONCURRENCY);
     const answers = await Promise.all(
       batch.map(async (group) => {
-        const answer = await resolveHit(group.hit);
+        const allowPrepare = prepareBudget.left > 0;
+        if (allowPrepare) {
+          prepareBudget.left -= 1;
+        }
+        const answer = await resolveHit(group.hit, allowPrepare);
         if (!answer) {
           return undefined;
         }

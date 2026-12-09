@@ -1643,11 +1643,21 @@ function render(): void {
       path.classList.add('cycle');
     }
     edgesEl.appendChild(path);
-    // 只要有一端**被钉住**，这条线就会随滚动改变形状，记下来逐帧重画。
-    // ⚠️ 判据必须是「被钉住」而不是「这一帧位移 ≠ 0」：位移的取值区间穿过 0
-    // （父框正好在自己槽位中央时位移就是 0），用位移判会出现「这一帧恰好为 0 → 这条边
-    // 永不登记 → 之后滚动时方框动了、箭头却没重画」的脱节。
-    if (stickyShifts.has(edge.from) || stickyShifts.has(edge.to)) {
+    // 一条线何时需要「随帧重画」：只要有一端**被钉住**，或这一端的显示位移与目标不一致
+    // （布局动画正在把它从旧位置挪到新位置）。
+    //
+    // ⚠️ 后半句是 2026-12-09 修「初次显示箭头错位」的关键：旧判据只看「被钉住」，
+    // 而布局动画的起点是**上一帧的总绘制 y**（`startTotal - box.y`），于是刚刚从
+    // 「上一张图的高位移」回到 0 的节点，显示位移非 0、目标却是 0 —— 它会被动画挪回去，
+    // 可它的连线没被登记，于是方框动了、箭头不动，画面上就是错位（持续 180ms）。
+    // 判据必须是「被钉住」而不是「这一帧位移 ≠ 0」：位移取值穿过 0
+    // （父框正好在自己槽位中央时位移就是 0），用位移判会漏登记。
+    if (
+      stickyShifts.has(edge.from) ||
+      stickyShifts.has(edge.to) ||
+      willMoveInAnimation(edge.from) ||
+      willMoveInAnimation(edge.to)
+    ) {
       stickyEdges.push({ path, from: edge.from, to: edge.to });
     }
   }
@@ -3280,6 +3290,21 @@ function applyStickyFrame(): void {
   // 手感反而更差（而且用户此刻的注意力在滚动上，不需要过渡）。插值只用于布局变化（展开/收起）。
   snapStickyShifts();
   paintStickyFrame(session);
+}
+
+/**
+ * 布局动画正在把这一格从旧位置挪到新位置吗？（显示位移 ≠ 目标位移）
+ *
+ * 用于决定「这条连线是否必须随帧重画」：方框动了、线不动就是错位。
+ * 动画没在跑时恒为 false（此时各节点的 transform 就是目标值）。
+ */
+function willMoveInAnimation(nodeId: string): boolean {
+  if (animFrom === undefined && animFrame === undefined) {
+    return false;
+  }
+  const displayed = displayedShifts.get(nodeId) ?? 0;
+  const target = stickyShifts.get(nodeId) ?? 0;
+  return Math.abs(displayed - target) > 0.5;
 }
 
 /** 把当前显示位移写进 DOM：方框的 transform 与相关连线的 `d`（两处都读 stickyShiftOf）。 */

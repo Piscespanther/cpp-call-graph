@@ -231,28 +231,54 @@ function subtreeMatchOrder<T extends { file: string; children: string[] }>(
     own.set(id, filter.matchIndex(node.file));
   }
   const order = new Map<string, number>();
-  const compute = (id: string, guard: Set<string>): number => {
-    const cached = order.get(id);
-    if (cached !== undefined) {
-      return cached;
+  /**
+   * 迭代式后序遍历（用户 2026-12-09「超大项目要快」）。
+   *
+   * 旧实现是「对每个节点各起一次递归、且每次带一个 new Set()」——
+   * 50k 节点时分配 5 万个集合、每个还要沿子树重复走，实测占「仅保留+排序」的大头。
+   * 这里改成显式栈的**单遍**后序：每个节点只访问一次，没有集合分配，
+   * 同时天然避免深链（上万层）的递归爆栈；环由 `state` 的「正在访问」挡住。
+   */
+  const state = new Map<string, 1 | 2>();
+  const stack: Array<{ id: string; expanded: boolean }> = [];
+  for (const id of Object.keys(nodes)) {
+    if (state.get(id) === 2) {
+      continue;
     }
-    if (guard.has(id) || nodes[id] === undefined) {
-      return Number.POSITIVE_INFINITY;
-    }
-    guard.add(id);
-    let best = own.get(id) ?? -1;
-    let value = best >= 0 ? best : Number.POSITIVE_INFINITY;
-    for (const child of nodes[id].children) {
-      const childOrder = compute(child, guard);
-      if (childOrder < value) {
-        value = childOrder;
+    stack.push({ id, expanded: false });
+    while (stack.length > 0) {
+      const entry = stack.pop() as { id: string; expanded: boolean };
+      const node = nodes[entry.id];
+      if (node === undefined) {
+        order.set(entry.id, Number.POSITIVE_INFINITY);
+        state.set(entry.id, 2);
+        continue;
+      }
+      if (entry.expanded) {
+        let value = own.get(entry.id) ?? -1;
+        let best = value >= 0 ? value : Number.POSITIVE_INFINITY;
+        for (const child of node.children) {
+          const childOrder = order.get(child);
+          if (childOrder !== undefined && childOrder < best) {
+            best = childOrder;
+          }
+        }
+        order.set(entry.id, best);
+        state.set(entry.id, 2);
+        continue;
+      }
+      if (state.get(entry.id) === 1) {
+        // 环：这一条链上已经访问过它，跳过（它的权重由后序那一趟给出）
+        continue;
+      }
+      state.set(entry.id, 1);
+      stack.push({ id: entry.id, expanded: true });
+      for (const child of node.children) {
+        if (state.get(child) !== 2) {
+          stack.push({ id: child, expanded: false });
+        }
       }
     }
-    order.set(id, value);
-    return value;
-  };
-  for (const id of Object.keys(nodes)) {
-    compute(id, new Set<string>());
   }
   return order;
 }
